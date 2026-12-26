@@ -37,7 +37,7 @@ AMLIMG_URL="${AMLIMG_URL:-https://github.com/hzyitc/AmlImg/releases/download/${A
 # against. A branch or tag name works as well (ARMBIAN_REF=main for a build
 # against today's tip), but a hash is what releases should use.
 ARMBIAN_REPO="${ARMBIAN_REPO:-https://github.com/armbian/build}"
-ARMBIAN_REF="${ARMBIAN_REF:-9d855fe8ebf16a81f07e3b5ced62b090dd541c4a}"
+ARMBIAN_REF="${ARMBIAN_REF:-07c1154cf9a43d35d5b57dac05d9b8b95c511c0b}"
 
 # ---------------------------------------------------------------------------
 # Image defaults

@@ -1,0 +1,525 @@
+Subject: mtd: rawnand: meson: implement M8 "new OOB" mode for >4KiB pages
+
+On the Meson8/Meson8b/Meson8m2 family, Amlogic's vendor NAND stack switches
+the controller into its "new OOB" mode for any chip whose page size exceeds
+4KiB (drivers/amlnf/phy/hw_controller.c: NFC_SET_OOB_MODE(3 << 26) when
+flash->pagesize > 4096, under AML_NAND_NEW_OOB and CONFIG_NAND_AML_M8).
+
+Previously this driver refused those chips in meson_nand_attach_chip() with
+-EOPNOTSUPP, which blocked the Hynix H27UBG8T2C (8KiB page, 640B OOB) fitted
+in Xunlei WS1508 raw-NAND units (issue #2).
+
+Implement M8 "new OOB" mode following Amlogic's hw_controller.c and
+boot_operation.c:
+
+  - Set NFC_NEW_OOB_MODE (GENMASK(27, 26), oob_on + oob_mode) in NFC_REG_CFG
+    when selecting a chip with new_oob_mode enabled, tracking the live
+    controller bit alongside bus_timing so enabling new_oob_mode during
+    attach_chip() always rewrites NFC_REG_CFG.
+  - Reserve NFC_NEW_OOB_USER_BYTES (16) flat user bytes in nand_ecc_choose_conf()
+    and expose them via meson_ooblayout_new_oob_ops (reserving bytes 0..1 for
+    the bad-block marker and placing ECC bytes starting at offset 16).
+  - Map the 16 user bytes directly to/from the leading 16 bytes of info_buf
+    (info_buf[0..1]), shift per-sector ECC status reads up by
+    NFC_NEW_OOB_INFO_OFFSET (2) entries (matching user_offset = 4 u32s in
+    controller_hwecc_correct()), and poll ECC_COMPLETE on
+    info_buf[ecc.steps + 2 - 1] (matching count += 16 / PER_INFO_BYTE in
+    controller_dma_read()).  ws1508-0100 already sizes info_buf with the
+    16-byte slack required for this layout.
+  - Zero info_buf before each read DMA and map info_buf with DMA_BIDIRECTIONAL
+    on reads so non-coherent ARM DMA flushes the zeros to DRAM before the
+    controller starts and cannot observe a stale ECC_COMPLETE bit from the
+    previous page read.
+  - Temporarily clear NFC_NEW_OOB_MODE around short-mode boot pages if
+    NAND_IS_BOOT_MEDIUM is ever active, matching boot_operation.c.
+  - Preserve all safety guards unchanged (read-only default unless
+    meson_nand.allow_write=1, vendor-region write protection, and forced
+    read-only whenever ECC is weaker than the chip requires).
+
+Still unverified on real M8 silicon for full read/write round-trips; keep
+.experimental and allow_write=0 default intact until confirmed on hardware.
+
+---
+diff --git a/drivers/mtd/nand/raw/meson_nand.c b/drivers/mtd/nand/raw/meson_nand.c
+index 3d90ec2dc..e56256d68 100644
+--- a/drivers/mtd/nand/raw/meson_nand.c
++++ b/drivers/mtd/nand/raw/meson_nand.c
+@@ -57,6 +57,16 @@
+ #define NFC_REG_VER		0x38
+ 
+ #define NFC_RB_IRQ_EN		BIT(21)
++/*
++ * M8 family "new OOB" mode (NFC_SET_OOB_MODE(3 << 26) in Amlogic's
++ * drivers/amlnf/phy/hw_controller.c: bit 26 oob_on, bit 27 oob_mode).
++ * Used on pages larger than 4KiB: the controller packs 16 flat user
++ * bytes into the first two PER_INFO_BYTE slots of info_buf and shifts
++ * per-sector ECC status entries up by two slots.
++ */
++#define NFC_NEW_OOB_MODE	GENMASK(27, 26)
++#define NFC_NEW_OOB_USER_BYTES	16
++#define NFC_NEW_OOB_INFO_OFFSET	(NFC_NEW_OOB_USER_BYTES / PER_INFO_BYTE)
+ 
+ #define CLK_DIV_SHIFT		0
+ #define CLK_DIV_WIDTH		6
+@@ -125,13 +135,11 @@
+ 
+ /*
+  * Amlogic's driver allocates (pagesize / 512) * PER_INFO_BYTE + 16 for this
+- * buffer (drivers/amlnf/phy/chip.c) and the 16 bytes are not padding: in the
+- * M8 "new OOB" mode the controller prepends two extra 8-byte entries before
+- * the per-sector ECC status words.  Carry the same slack so a controller in
+- * that mode cannot write past the allocation even though this driver does
+- * not (yet) know how to interpret the shifted layout.
++ * buffer (drivers/amlnf/phy/chip.c): in the M8 "new OOB" mode the controller
++ * prepends two extra 8-byte entries (16 flat user bytes) ahead of the
++ * per-sector ECC status words.
+  */
+-#define NFC_INFO_SLACK_BYTES	16
++#define NFC_INFO_SLACK_BYTES	NFC_NEW_OOB_USER_BYTES
+ 
+ /*
+  * ~10ms worth of 10-15us polls.  A page read that has not raised
+@@ -198,6 +206,7 @@ struct meson_nfc_nand_chip {
+ 	u32 boot_page_step;
+ 
+ 	u32 bch_mode;
++	bool new_oob_mode;
+ 	u8 *data_buf;
+ 	__le64 *info_buf;
+ 	u32 info_buf_size;
+@@ -230,9 +239,8 @@ struct meson_nfc_data {
+ 	/* this SoC's port has never been validated on real silicon */
+ 	bool experimental;
+ 	/*
+-	 * M8 family: for a page larger than 4KiB the vendor code puts the
+-	 * controller into its "new OOB" mode, which this driver cannot read
+-	 * (see meson_nand_attach_chip())
++	 * M8 family: for a page larger than 4KiB the controller uses its
++	 * "new OOB" mode (NFC_NEW_OOB_MODE = 3 << 26 in NFC_REG_CFG).
+ 	 */
+ 	bool new_oob_over_4k;
+ 	/* BCH code the boot ROM uses for the short-mode pages */
+@@ -265,6 +273,7 @@ struct meson_nfc {
+ 
+ 	unsigned long clk_rate;
+ 	u32 bus_timing;
++	bool new_oob_mode;
+ 
+ 	struct device *dev;
+ 	void __iomem *reg_base;
+@@ -373,7 +382,8 @@ static void meson_nfc_select_chip(struct nand_chip *nand, int chip)
+ {
+ 	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
+ 	struct meson_nfc *nfc = nand_get_controller_data(nand);
+-	int ret, value;
++	int ret;
++	u32 value;
+ 
+ 	if (chip < 0 || WARN_ON_ONCE(chip >= meson_chip->nsels))
+ 		return;
+@@ -392,11 +402,15 @@ static void meson_nfc_select_chip(struct nand_chip *nand, int chip)
+ 		}
+ 		nfc->clk_rate = meson_chip->clk_rate;
+ 	}
+-	if (nfc->bus_timing != meson_chip->bus_timing) {
++	if (nfc->bus_timing != meson_chip->bus_timing ||
++	    nfc->new_oob_mode != meson_chip->new_oob_mode) {
+ 		value = (NFC_CLK_CYCLE - 1) | (meson_chip->bus_timing << 5);
++		if (meson_chip->new_oob_mode)
++			value |= NFC_NEW_OOB_MODE;
+ 		writel(value, nfc->reg_base + NFC_REG_CFG);
+ 		writel((1 << 31), nfc->reg_base + NFC_REG_CMD);
+-		nfc->bus_timing =  meson_chip->bus_timing;
++		nfc->bus_timing = meson_chip->bus_timing;
++		nfc->new_oob_mode = meson_chip->new_oob_mode;
+ 	}
+ }
+ 
+@@ -429,10 +443,28 @@ static int meson_nfc_is_boot_page(struct nand_chip *nand, int page)
+ 	       (page < meson_chip->boot_pages);
+ }
+ 
++/*
++ * Leading PER_INFO_BYTE entries ahead of the per-sector ECC status words.
++ * In M8 "new OOB" mode on normal ECC pages, info_buf[0..1] carry the 16 flat
++ * user bytes and the ECC status words begin at info_buf[2] (user_offset = 4
++ * u32s in Amlogic's drivers/amlnf/phy/hw_controller.c).  Raw transfers and
++ * short-mode boot pages do not use the new-OOB layout.
++ */
++static u32 meson_nfc_info_offset(struct nand_chip *nand, int raw, int page)
++{
++	const struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
++
++	if (meson_chip->new_oob_mode && !raw && !meson_nfc_is_boot_page(nand, page))
++		return NFC_NEW_OOB_INFO_OFFSET;
++
++	return 0;
++}
++
+ /*
+  * How many PER_INFO_BYTE entries the controller writes back for one transfer.
+- * This is the sector count meson_nfc_cmd_access() programs into the command,
+- * which is not nand->ecc.steps in short/boot-page mode.
++ * This is the sector count meson_nfc_cmd_access() programs into the command
++ * plus any leading new-OOB user entries, which is not nand->ecc.steps in
++ * short/boot-page mode or in M8 new-OOB mode.
+  */
+ static u32 meson_nfc_info_entries(struct nand_chip *nand, int raw, int page)
+ {
+@@ -444,7 +476,7 @@ static u32 meson_nfc_info_entries(struct nand_chip *nand, int raw, int page)
+ 	if (meson_nfc_is_boot_page(nand, page))
+ 		return mtd->writesize / NFC_MIN_ECC_UNIT;
+ 
+-	return nand->ecc.steps;
++	return nand->ecc.steps + meson_nfc_info_offset(nand, raw, page);
+ }
+ 
+ static void meson_nfc_cmd_access(struct nand_chip *nand, int raw, bool dir, int page)
+@@ -549,9 +581,19 @@ static u8 *meson_nfc_data_ptr(struct nand_chip *nand, int i)
+ static void meson_nfc_get_data_oob(struct nand_chip *nand,
+ 				   u8 *buf, u8 *oobbuf)
+ {
++	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
++	struct mtd_info *mtd = nand_to_mtd(nand);
+ 	int i, oob_len = 0;
+ 	u8 *dsrc, *osrc;
+ 
++	if (meson_chip->new_oob_mode) {
++		if (buf)
++			memcpy(buf, meson_chip->data_buf, mtd->writesize);
++		memcpy(oobbuf, meson_chip->data_buf + mtd->writesize,
++		       mtd->oobsize);
++		return;
++	}
++
+ 	oob_len = nand->ecc.bytes + 2;
+ 	for (i = 0; i < nand->ecc.steps; i++) {
+ 		if (buf) {
+@@ -568,9 +610,19 @@ static void meson_nfc_get_data_oob(struct nand_chip *nand,
+ static void meson_nfc_set_data_oob(struct nand_chip *nand,
+ 				   const u8 *buf, u8 *oobbuf)
+ {
++	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
++	struct mtd_info *mtd = nand_to_mtd(nand);
+ 	int i, oob_len = 0;
+ 	u8 *dsrc, *osrc;
+ 
++	if (meson_chip->new_oob_mode) {
++		if (buf)
++			memcpy(meson_chip->data_buf, buf, mtd->writesize);
++		memcpy(meson_chip->data_buf + mtd->writesize, oobbuf,
++		       mtd->oobsize);
++		return;
++	}
++
+ 	oob_len = nand->ecc.bytes + 2;
+ 	for (i = 0; i < nand->ecc.steps; i++) {
+ 		if (buf) {
+@@ -693,12 +745,18 @@ static int meson_nfc_queue_rb(struct nand_chip *nand, int timeout_ms,
+ 	}
+ }
+ 
+-static void meson_nfc_set_user_byte(struct nand_chip *nand, u8 *oob_buf)
++static void meson_nfc_set_user_byte(struct nand_chip *nand, u8 *oob_buf,
++				    int page)
+ {
+ 	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
+ 	__le64 *info;
+ 	int i, count;
+ 
++	if (meson_nfc_info_offset(nand, 0, page)) {
++		memcpy(meson_chip->info_buf, oob_buf, NFC_NEW_OOB_USER_BYTES);
++		return;
++	}
++
+ 	for (i = 0, count = 0; i < nand->ecc.steps; i++, count += (2 + nand->ecc.bytes)) {
+ 		info = &meson_chip->info_buf[i];
+ 		*info |= oob_buf[count];
+@@ -706,12 +764,18 @@ static void meson_nfc_set_user_byte(struct nand_chip *nand, u8 *oob_buf)
+ 	}
+ }
+ 
+-static void meson_nfc_get_user_byte(struct nand_chip *nand, u8 *oob_buf)
++static void meson_nfc_get_user_byte(struct nand_chip *nand, u8 *oob_buf,
++				    int page)
+ {
+ 	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
+ 	__le64 *info;
+ 	int i, count;
+ 
++	if (meson_nfc_info_offset(nand, 0, page)) {
++		memcpy(oob_buf, meson_chip->info_buf, NFC_NEW_OOB_USER_BYTES);
++		return;
++	}
++
+ 	for (i = 0, count = 0; i < nand->ecc.steps; i++, count += (2 + nand->ecc.bytes)) {
+ 		info = &meson_chip->info_buf[i];
+ 		oob_buf[count] = *info;
+@@ -720,15 +784,16 @@ static void meson_nfc_get_user_byte(struct nand_chip *nand, u8 *oob_buf)
+ }
+ 
+ static int meson_nfc_ecc_correct(struct nand_chip *nand, u32 *bitflips,
+-				 u64 *correct_bitmap)
++				 u64 *correct_bitmap, int page)
+ {
+ 	struct mtd_info *mtd = nand_to_mtd(nand);
+ 	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
++	u32 info_offset = meson_nfc_info_offset(nand, 0, page);
+ 	__le64 *info;
+ 	int ret = 0, i;
+ 
+ 	for (i = 0; i < nand->ecc.steps; i++) {
+-		info = &meson_chip->info_buf[i];
++		info = &meson_chip->info_buf[info_offset + i];
+ 		if (ECC_ERR_CNT(*info) != ECC_UNCORRECTABLE) {
+ 			mtd->ecc_stats.corrected += ECC_ERR_CNT(*info);
+ 			*bitflips = max_t(u32, *bitflips, ECC_ERR_CNT(*info));
+@@ -740,11 +805,14 @@ static int meson_nfc_ecc_correct(struct nand_chip *nand, u32 *bitflips,
+ 			mtd->ecc_stats.corrected += ECC_ZERO_CNT(*info);
+ 			*bitflips = max_t(u32, *bitflips,
+ 					  ECC_ZERO_CNT(*info));
+-			ret = ECC_CHECK_RETURN_FF;
++			if (!ret)
++				ret = ECC_CHECK_RETURN_FF;
+ 		} else {
+ 			ret = -EBADMSG;
+ 		}
+ 	}
++	if (ret == ECC_CHECK_RETURN_FF && *correct_bitmap)
++		ret = -EBADMSG;
+ 	return ret;
+ }
+ 
+@@ -769,7 +837,11 @@ static int meson_nfc_dma_buffer_setup(struct nand_chip *nand, void *databuf,
+ 	writel(cmd, nfc->reg_base + NFC_REG_CMD);
+ 
+ 	if (infobuf) {
+-		nfc->iaddr = dma_map_single(nfc->dev, infobuf, infolen, dir);
++		enum dma_data_direction info_dir =
++			dir == DMA_FROM_DEVICE ? DMA_BIDIRECTIONAL : dir;
++
++		nfc->iaddr = dma_map_single(nfc->dev, infobuf, infolen,
++					    info_dir);
+ 		ret = dma_mapping_error(nfc->dev, nfc->iaddr);
+ 		if (ret) {
+ 			dev_err(nfc->dev, "DMA mapping error\n");
+@@ -796,7 +868,10 @@ static void meson_nfc_dma_buffer_release(struct nand_chip *nand,
+ 
+ 	dma_unmap_single(nfc->dev, nfc->daddr, datalen, dir);
+ 	if (infolen) {
+-		dma_unmap_single(nfc->dev, nfc->iaddr, infolen, dir);
++		enum dma_data_direction info_dir =
++			dir == DMA_FROM_DEVICE ? DMA_BIDIRECTIONAL : dir;
++
++		dma_unmap_single(nfc->dev, nfc->iaddr, infolen, info_dir);
+ 		nfc->info_bytes = 0;
+ 	}
+ }
+@@ -914,6 +989,7 @@ static int meson_nfc_write_page_sub(struct nand_chip *nand,
+ 	struct mtd_info *mtd = nand_to_mtd(nand);
+ 	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
+ 	struct meson_nfc *nfc = nand_get_controller_data(nand);
++	bool boot_page_toggle;
+ 	int data_len, info_len;
+ 	u32 cmd;
+ 	int ret;
+@@ -940,12 +1016,22 @@ static int meson_nfc_write_page_sub(struct nand_chip *nand,
+ 	if (ret)
+ 		return ret;
+ 
++	boot_page_toggle = meson_chip->new_oob_mode && !raw &&
++			   meson_nfc_is_boot_page(nand, page);
++	if (boot_page_toggle)
++		writel(readl(nfc->reg_base + NFC_REG_CFG) & ~NFC_NEW_OOB_MODE,
++		       nfc->reg_base + NFC_REG_CFG);
++
+ 	meson_nfc_cmd_access(nand, raw, DIRWRITE, page);
+ 
+ 	cmd = nfc->param.chip_select | NFC_CMD_CLE | NAND_CMD_PAGEPROG;
+ 	writel(cmd, nfc->reg_base + NFC_REG_CMD);
+ 	meson_nfc_queue_rb(nand, PSEC_TO_MSEC(sdr->tPROG_max), false);
+ 
++	if (boot_page_toggle)
++		writel(readl(nfc->reg_base + NFC_REG_CFG) | NFC_NEW_OOB_MODE,
++		       nfc->reg_base + NFC_REG_CFG);
++
+ 	meson_nfc_dma_buffer_release(nand, data_len, info_len, DMA_TO_DEVICE);
+ 
+ 	return ret;
+@@ -970,7 +1056,7 @@ static int meson_nfc_write_page_hwecc(struct nand_chip *nand,
+ 
+ 	memcpy(meson_chip->data_buf, buf, mtd->writesize);
+ 	memset(meson_chip->info_buf, 0, meson_chip->info_buf_size);
+-	meson_nfc_set_user_byte(nand, oob_buf);
++	meson_nfc_set_user_byte(nand, oob_buf, page);
+ 
+ 	return meson_nfc_write_page_sub(nand, page, 0);
+ }
+@@ -1007,7 +1093,7 @@ static int meson_nfc_check_ecc_pages_valid(struct meson_nfc *nfc,
+ 		/* info is updated by nfc dma engine*/
+ 		smp_rmb();
+ 		dma_sync_single_for_cpu(nfc->dev, nfc->iaddr, nfc->info_bytes,
+-					DMA_FROM_DEVICE);
++					DMA_BIDIRECTIONAL);
+ 		if (*info & ECC_COMPLETE)
+ 			return 0;
+ 	}
+@@ -1023,6 +1109,7 @@ static int meson_nfc_read_page_sub(struct nand_chip *nand,
+ 	struct mtd_info *mtd = nand_to_mtd(nand);
+ 	struct meson_nfc *nfc = nand_get_controller_data(nand);
+ 	struct meson_nfc_nand_chip *meson_chip = to_meson_nand(nand);
++	bool boot_page_toggle;
+ 	int data_len, info_len;
+ 	int ret;
+ 
+@@ -1030,6 +1117,8 @@ static int meson_nfc_read_page_sub(struct nand_chip *nand,
+ 
+ 	data_len =  mtd->writesize + mtd->oobsize;
+ 	info_len = meson_chip->info_buf_size;
++	/* Clear stale ECC_COMPLETE bits before arming DMA */
++	memset(meson_chip->info_buf, 0, info_len);
+ 
+ 	ret = meson_nfc_rw_cmd_prepare_and_execute(nand, page, DIRREAD);
+ 	if (ret)
+@@ -1041,12 +1130,22 @@ static int meson_nfc_read_page_sub(struct nand_chip *nand,
+ 	if (ret)
+ 		return ret;
+ 
++	boot_page_toggle = meson_chip->new_oob_mode && !raw &&
++			   meson_nfc_is_boot_page(nand, page);
++	if (boot_page_toggle)
++		writel(readl(nfc->reg_base + NFC_REG_CFG) & ~NFC_NEW_OOB_MODE,
++		       nfc->reg_base + NFC_REG_CFG);
++
+ 	meson_nfc_cmd_access(nand, raw, DIRREAD, page);
+ 
+ 	ret = meson_nfc_wait_dma_finish(nfc);
+ 	if (!ret)
+ 		ret = meson_nfc_check_ecc_pages_valid(nfc, nand, raw, page);
+ 
++	if (boot_page_toggle)
++		writel(readl(nfc->reg_base + NFC_REG_CFG) | NFC_NEW_OOB_MODE,
++		       nfc->reg_base + NFC_REG_CFG);
++
+ 	meson_nfc_dma_buffer_release(nand, data_len, info_len, DMA_FROM_DEVICE);
+ 
+ 	return ret;
+@@ -1082,8 +1181,8 @@ static int meson_nfc_read_page_hwecc(struct nand_chip *nand, u8 *buf,
+ 	if (ret)
+ 		return ret;
+ 
+-	meson_nfc_get_user_byte(nand, oob_buf);
+-	ret = meson_nfc_ecc_correct(nand, &bitflips, &correct_bitmap);
++	meson_nfc_get_user_byte(nand, oob_buf, page);
++	ret = meson_nfc_ecc_correct(nand, &bitflips, &correct_bitmap, page);
+ 	if (ret == ECC_CHECK_RETURN_FF) {
+ 		if (buf)
+ 			memset(buf, 0xff, mtd->writesize);
+@@ -1375,6 +1474,38 @@ static const struct mtd_ooblayout_ops meson_ooblayout_ops = {
+ 	.free = meson_ooblayout_free,
+ };
+ 
++static int meson_ooblayout_new_oob_ecc(struct mtd_info *mtd, int section,
++				       struct mtd_oob_region *oobregion)
++{
++	struct nand_chip *nand = mtd_to_nand(mtd);
++
++	if (section)
++		return -ERANGE;
++
++	oobregion->offset = NFC_NEW_OOB_USER_BYTES;
++	oobregion->length = nand->ecc.steps * nand->ecc.bytes;
++
++	return 0;
++}
++
++static int meson_ooblayout_new_oob_free(struct mtd_info *mtd, int section,
++					struct mtd_oob_region *oobregion)
++{
++	if (section)
++		return -ERANGE;
++
++	/* Reserve bytes 0..1 for the bad-block marker */
++	oobregion->offset = 2;
++	oobregion->length = NFC_NEW_OOB_USER_BYTES - 2;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops meson_ooblayout_new_oob_ops = {
++	.ecc = meson_ooblayout_new_oob_ecc,
++	.free = meson_ooblayout_new_oob_free,
++};
++
+ static int meson_nfc_clk_init(struct meson_nfc *nfc)
+ {
+ 	struct clk_parent_data nfc_divider_parent_data[1] = {0};
+@@ -1712,23 +1843,11 @@ static int meson_nand_attach_chip(struct nand_chip *nand)
+ 	 * (drivers/amlnf/phy/hw_controller.c: NFC_SET_OOB_MODE(3 << 26) when
+ 	 * flash->pagesize > 4096, guarded by AML_NAND_NEW_OOB and
+ 	 * CONFIG_NAND_AML_M8).  In that mode the info buffer gains two leading
+-	 * 8-byte entries, the per-sector ECC status words start 16 bytes in,
+-	 * and the user/OOB bytes become a flat 16-byte block at the front
+-	 * instead of two bytes per ECC step.
+-	 *
+-	 * This driver models none of that: it never touches NFC_REG_CFG bits
+-	 * 26:27 -- meson_nfc_select_chip() writes that register wholesale and
+-	 * so actively clears them -- and reads the status words and user bytes
+-	 * from entry 0 onwards.  Every page the vendor wrote on such a part
+-	 * would therefore come back with wrong OOB and an ECC status read from
+-	 * the wrong words.  Refuse instead of returning plausible rubbish.
++	 * 8-byte entries holding 16 flat user bytes, and the per-sector ECC
++	 * status words start at info_buf[2].
+ 	 */
+-	if (nfc->data->new_oob_over_4k && mtd->writesize > 4096) {
+-		dev_err(nfc->dev,
+-			"%u byte page (id %*ph): the vendor wrote this chip in the M8 \"new OOB\" layout, which this driver does not implement\n",
+-			mtd->writesize, nand->id.len, nand->id.data);
+-		return -EOPNOTSUPP;
+-	}
++	if (nfc->data->new_oob_over_4k && mtd->writesize > 4096)
++		meson_chip->new_oob_mode = true;
+ 
+ 	/*
+ 	 * Arm the address guard as early as possible: everything installed
+@@ -1757,13 +1876,16 @@ static int meson_nand_attach_chip(struct nand_chip *nand)
+ 		nand->options |= NAND_NEED_SCRAMBLING;
+ 
+ 	ret = nand_ecc_choose_conf(nand, nfc->data->ecc_caps,
+-				   mtd->oobsize - 2);
++				   mtd->oobsize -
++				   (meson_chip->new_oob_mode ?
++				    NFC_NEW_OOB_USER_BYTES : 2));
+ 	if (ret) {
+ 		dev_err(nfc->dev, "failed to ECC init\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	mtd_set_ooblayout(mtd, &meson_ooblayout_ops);
++	mtd_set_ooblayout(mtd, meson_chip->new_oob_mode ?
++			  &meson_ooblayout_new_oob_ops : &meson_ooblayout_ops);
+ 
+ 	ret = meson_nand_bch_mode(nand);
+ 	if (ret)
+@@ -1814,10 +1936,11 @@ static int meson_nand_attach_chip(struct nand_chip *nand)
+ 	 * bytes in the log were not enough to tell which part it was.
+ 	 */
+ 	dev_info(nfc->dev,
+-		 "page %u oob %u erase %u ecc %d/%d bch %u scramble %d clk %lu Hz id %*ph\n",
++		 "page %u oob %u erase %u ecc %d/%d bch %u scramble %d new_oob %d clk %lu Hz id %*ph\n",
+ 		 mtd->writesize, mtd->oobsize, mtd->erasesize,
+ 		 nand->ecc.size, nand->ecc.strength, meson_chip->bch_mode,
+ 		 !!(nand->options & NAND_NEED_SCRAMBLING),
++		 meson_chip->new_oob_mode,
+ 		 clk_get_rate(nfc->nand_clk), nand->id.len, nand->id.data);
+ 
+ 	return ret;
+@@ -2081,7 +2204,7 @@ static const struct meson_nfc_data meson_axg_data = {
+  * register map and command encoding are identical to the GXL one; what differs
+  * is everything around it -- its own clock tree instead of a borrowed
+  * SD_EMMC_C divider, a BCH60 boot mode instead of BCH8, an unconditional
+- * scrambler, and a "new OOB" page layout this driver does not implement.
++ * scrambler, and a "new OOB" page layout for pages larger than 4KiB.
+  *
+  * PROBE VALIDATED ON SILICON, DATA PATH NOT.  Two Meson8b (S805) boards have
+  * run this: on both the controller clocks, the pinmux takes, and RESET and

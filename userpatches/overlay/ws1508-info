@@ -37,19 +37,26 @@ else
         # a read-only "vendor" region and a writable "ubi" one, so
         # mtd0's size is NOT the chip size and mtd0's flags can never
         # show writable however meson_nand.allow_write is set.
+        ubi_slc=0
         for d in /sys/class/mtd/mtd[0-9]*; do
             case "${d}" in *ro) continue ;; esac
             [ -r "${d}/name" ] || continue
+            mtdname=$(cat "${d}/name")
             mtdsize=$(cat "${d}/size" 2>/dev/null || echo 0)
             mtdflags=$(cat "${d}/flags" 2>/dev/null || echo 0)
-            # 0x400 is MTD_WRITEABLE
+            # 0x400 is MTD_WRITEABLE, 0x4000 is MTD_SLC_ON_MLC_EMULATION
             if [ $((mtdflags & 0x400)) -eq 0 ]; then
                 acc="read-only"
             else
                 acc="WRITABLE"
             fi
-            printf '%-9s %-8s %5s MB  %s\n' "${d##*/}:" \
-                "$(cat "${d}/name")" "$((mtdsize / 1024 / 1024))" "${acc}"
+            slc=""
+            if [ $((mtdflags & 0x4000)) -ne 0 ]; then
+                slc=" (SLC emulation)"
+                [ "${mtdname}" = "ubi" ] && ubi_slc=1
+            fi
+            printf '%-9s %-8s %5s MB  %s%s\n' "${d##*/}:" \
+                "${mtdname}" "$((mtdsize / 1024 / 1024))" "${acc}" "${slc}"
         done
         mtdtype=$(cat /sys/class/mtd/mtd0/type 2>/dev/null || echo '?')
         echo "geometry: erase block $(cat /sys/class/mtd/mtd0/erasesize) B, page $(cat /sys/class/mtd/mtd0/writesize) B, ${mtdtype}"
@@ -63,10 +70,17 @@ else
         # full chip ID, which is what identifies the part.
         dmesg 2>/dev/null | grep -E "meson-nand.*(page [0-9]+ oob|read-only)" | sed 's/^/  /'
         echo
-        if [ "${mtdtype}" = "mlc-nand" ]; then
-            echo "This chip is MLC. UBI refuses MLC flash, so the internal"
-            echo "NAND cannot hold the root filesystem: keep running from"
-            echo "the USB stick, which is the supported setup for this unit."
+        if [ "${mtdtype}" = "mlc-nand" ] && [ "${ubi_slc}" -eq 0 ]; then
+            echo "This chip is MLC without an SLC-emulation pairing scheme."
+            echo "UBI refuses raw MLC flash, so the internal NAND cannot hold"
+            echo "the root filesystem: keep running from the USB stick, which"
+            echo "is the supported setup for this unit."
+        elif [ "${mtdtype}" = "mlc-nand" ]; then
+            echo "This chip is MLC; the 'ubi' partition runs in SLC-emulation"
+            echo "mode (half capacity, lower pages only) so UBI can attach."
+            echo "Data-path read/write and NAND boot are still experimental"
+            echo "and unverified on S805 silicon; 'ws1508-nand-probe' can"
+            echo "inspect it read-only. USB stick remains the verified setup."
         else
             echo "The driver attached. Reading vendor-written pages correctly"
             echo "is still unverified on this SoC; 'ws1508-nand-probe' can"
@@ -83,10 +97,10 @@ else
         echo
         echo "         fdtfile=meson8b-ws1508-nand.dtb"
         echo
-        echo "  2. it is enabled and the driver declined the chip."
-        echo "     It does that for parts with pages larger than"
-        echo "     4KiB, such as the Hynix H27UBG8T2C found in these"
-        echo "     boxes. 'dmesg | grep -i meson-nand' says which."
+        echo "  2. it is enabled and the driver declined the chip"
+        echo "     (for example, 16KiB-page dies where page + oob"
+        echo "     exceeds the 16383-byte raw transfer limit)."
+        echo "     'dmesg | grep -i meson-nand' says which."
         echo
         echo "Either way the root filesystem stays on USB or SD: flash"
         echo "ws1508-uboot.burn.img (bootloader only) and boot the"

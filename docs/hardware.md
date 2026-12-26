@@ -124,10 +124,10 @@ cat /proc/cmdline | tr ' ' '\n' | grep ws1508.store
 
 主线的 `drivers/mtd/nand/raw/meson_nand.c` 原本只认 `amlogic,meson-gxl-nfc`
 和 `amlogic,meson-axg-nfc`。本项目在
-`userpatches/kernel/archive/meson-6.12/` 下带了 **7 个**补丁
-（`ws1508-0100` 到 `ws1508-0106`），把 meson8/meson8b 加了进去：
+`userpatches/kernel/archive/meson-6.12/` 下带了 **9 个** NAND 补丁
+（`ws1508-0100` 到 `ws1508-0108`），把 meson8/meson8b 加了进去：
 寄存器映射和命令编码和 GXL 完全一样，差别在时钟树、启动页的 BCH 码、
-加扰器和一个会越界的 DMA。
+加扰器、大页的「new OOB」模式以及 MLC 配对页的 SLC 模拟。
 
 | 补丁 | 动的文件 |
 |---|---|
@@ -138,8 +138,10 @@ cat /proc/cmdline | tr ' ' '\n' | grep ws1508.store
 | `0104` | `arch/arm/boot/dts/amlogic/meson8b.dtsi`：NFC 节点和 nand 引脚组 |
 | `0105` | `nand_ids.c`：按完整 ID 收录海力士 H27UBG8T2C（主线的解码把它算成 4KB 页） |
 | `0106` | `meson_nand.c`：ECC 满足不了芯片要求时一律只读；日志打印芯片完整 ID |
+| `0107` | `meson_nand.c`：实现 M8「new OOB」模式（`3 << 26`，支持大于 4KB 页）并修正读前 info DMA 清零/缓存方向 |
+| `0108` | `nand_base.c` / `nand_hynix.c` / `ofpart_core.c`：加海力士 20nm `dist6` 配对页表并给 DT `slc-mode` 加安全守卫 |
 
-审查或 rebase 的时候请数够 7 个 —— 尤其是 `0102` 和 `0106`，
+审查或 rebase 的时候请数够 9 个 —— 尤其是 `0102` 和 `0106`，
 它们是 `meson_nand.allow_write=1` 和厂商引导区之间仅有的东西。
 
 ### 先说清楚：引导程序怎么读 NAND，以及为什么两边不能共用区域
@@ -165,16 +167,18 @@ cat /proc/cmdline | tr ' ' '\n' | grep ws1508.store
   映射表存在页的 OOB 里，所以 Linux 永远算不出它的逻辑→物理映射。
   **两边不能共用同一块区域。**
 
-本项目为此做过一条「从内置 NAND 启动」的路：按物理位置把芯片切开，
+本项目为此做了一条「从内置 NAND 启动」的路：按物理位置把芯片切开，
 厂商栈拿前 384MiB（引导页 + 元数据窗口 + 它要读的 NFTL 分区），Linux 拿剩下的
 做 UBI；引导程序用 `imgread kernel boot` 从厂商 `boot` 分区读 Android boot.img，
-写在 U-Boot 环境变量 `boot_nand` 里。**这条路在已知的 WS1508 NAND 芯片上走不通**：
-它要求芯片是 SLC、页不大于 4KB，而实测的海力士 H27UBG8T2C 是 MLC、8KB 页
-（见下面「闪存是哪颗：实测结果」）。代码留着，但 NAND 安装包已不再随 Release 发布。
+写在 U-Boot 环境变量 `boot_nand` 里。对于实测的海力士 H27UBG8T2C（MLC、8KB 页），
+`ws1508-0107` 补上了 M8 的 `new OOB` 布局，`ws1508-0108` 补上了 `dist6` 配对页表
+并在 `ubi` 分区启用 `slc-mode`（只写下页，可用空间减半至约 1.7GB，UBI 允许挂载）。
+由于完整读写与启动尚未在实机验证，NAND 安装包目前仍仅作为 Actions Artifacts 提供，
+暂不随 Release 发布。
 
-内核这边，驱动肯接芯片时会给出两个 MTD：`/dev/mtd0`（`vendor`，前 384MiB，
-设备树里就写死只读）和 `/dev/mtd1`（`ubi`，剩下的）。在 H27UBG8T2C 上驱动会拒绝，
-两个都不会出现。
+内核这边，驱动挂载成功时会给出两个 MTD：`/dev/mtd0`（`vendor`，前 384MiB，
+设备树里就写死只读）和 `/dev/mtd1`（`ubi`，剩下的；在 H27UBG8T2C 上运行于 SLC 模拟模式，
+暴露容量和擦除块大小减半）。页+OOB 超过 16383 字节的芯片（如 16KB 页）仍会被拒绝。
 
 ### 怎么开
 
@@ -326,16 +330,16 @@ dmesg | grep -i meson-nand
 能看到厂商那边的料号。
 
 几何参数一出来，有三个判断可以立刻做——驱动在 attach 时会打印一行
-`page ... oob ... erase ... ecc ... bch ... clk ... id ...`，照着看：
+`page ... oob ... erase ... ecc ... bch ... scramble ... new_oob ... clk ... id ...`，照着看：
 
 | 看到什么 | 结论 |
 |---|---|
-| `page` > 4096 | 厂商是用 `AML_NAND_NEW_OOB` 模式写的，主线驱动复现不了这种排布，会拒绝挂载（H27UBG8T2C 就是这种） |
-| `page` + `oob` > 16383 | `meson_nand_attach_chip()` 直接拒绝，raw 模式一次传不完一页 |
-| `oob` 大小 | 决定能选多强的 ECC：厂商的规则是 `oobsize / 步数 >= ecc_bytes + 2` |
+| `page` > 4096 | 驱动自动启用 M8 的 `AML_NAND_NEW_OOB` 模式（`new_oob 1`，`ws1508-0107`）；H27UBG8T2C 会选出 `BCH40/1K` + 加扰器，并在 `ubi` 分区进入 SLC 模拟（`ws1508-0108`） |
+| `page` + `oob` > 16383 | `meson_nand_attach_chip()` 直接拒绝，raw 模式一次传不完一页（例如 16KB 页的芯片） |
+| `oob` 大小 | 决定能选多强的 ECC：厂商的规则是 `oobsize / 步数 >= ecc_bytes + 2`（new OOB 模式下预留 16 字节用户 OOB） |
 
-设备树里 ECC 是**故意没写死**的，等实机读出几何参数之后再填
-`nand-ecc-step-size` 和 `nand-ecc-strength`。
+设备树里 ECC 是**故意没写死**的，让内核按芯片要求和 OOB 容量自动匹配（H27UBG8T2C 上
+自动落到 `40b/1KB`，与厂商 U-Boot 的 `BCH40_1K` 一致）。
 
 ### 已知没验证过的地方
 
@@ -349,14 +353,19 @@ dmesg | grep -i meson-nand
   认成 4KB 页，驱动就带着错的参数挂了上去；用户加了 `meson_nand.allow_write=1`
   跑安装脚本，擦写命令落到了别的物理块上，超出芯片的地址还可能绕回芯片开头。
   厂商区写保护是按同一套错误参数算地址的，拦不住。现在的对策是两道：
-  `0105` 让这颗芯片被正确识别（随即被拒绝），`0106` 在「芯片要求的 ECC 强度
+  `0105` 让这颗芯片被正确识别为 8KB 页，`0106` 在「芯片要求的 ECC 强度
   这个控制器在报出来的 OOB 里放不下」时一律只读 —— 页大小报小了，OOB 也会跟着
   报小，这个矛盾就是误识别最常见的外在症状。
-- **没有 `/dev/mtd0` 是正常结果之一。** 页大于 4KB 的芯片驱动会拒绝，
-  `dmesg | grep -i meson-nand` 会说明原因并打印芯片 ID。
-- **就算出来了，读到的内容也可能是错的。** 厂商写过的页用硬件 ECC 读回来
-  纠不动，是 ECC 强度 / 加扰器设置还没对上的**预期结果**，
-  不能直接当成「闪存坏了」。设备树里 ECC 故意没写死，就是等实机数据。
+- **M8 `new OOB` 数据通路和 `dist6` SLC 模拟尚未在实机跑过完整读写。**
+  `ws1508-0107` 和 `ws1508-0108` 严格按 Amlogic 厂商驱动（`hw_controller.c`、
+  `boot_operation.c`、`new_nand.c` 的 `pagelist_hynix256`）实现，但还没有人拿它在
+  S805 实机上做过 ECC 读写、坏块扫描和 UBI/UBIFS 挂载启动验证。因此驱动依然保持
+  默认关闭设备树、默认只读。
+- **没有 `/dev/mtd0` 仍是可能结果。** 页 + OOB 超过 16383 字节的芯片（如 16KB 页）
+  驱动会拒绝，`dmesg | grep -i meson-nand` 会说明原因并打印芯片 ID。
+- **就算出来了，读厂商写过的页也可能报错。** 厂商写过的页用硬件 ECC 读回来
+  纠不动，可能是 ECC/加扰器/OOB 细节仍未完全对齐，也可能是坏块或擦除页状态，
+  不能直接当成「闪存坏了」。建议先在只读模式下跑 `ws1508-nand-probe` 并反馈日志。
 - **中断号是个未知数，所以设备树里干脆没写。** `ws1508-0104` 给
   `meson8b.dtsi` 加的那个 nfc 节点**没有 `interrupts` 属性**，
   于是 `platform_get_irq_optional()` 返回 `-ENXIO`，`use_soft_waitrdy`
@@ -370,12 +379,10 @@ dmesg | grep -i meson-nand
   Amlogic 自己的 m8 驱动给这个缓冲区留了余量 ——
   `buf_size = (pagesize / ecc_unit) * PER_INFO_BYTE; buf_size += 16;`
   （`work/uboot-nand/drivers/amlnf/phy/chip.c:233-234`）。
-  厂商在自己的硅片上给自己的分配打了 16 字节的补丁，这正是怀疑主线那份
-  「按 `ecc.steps` 精确分配」会被控制器写越界的理由。
+  厂商在自己的硅片上给自己的分配打了 16 字节的补丁，这正是 M8 `new OOB` 模式
+  在 `info_buf` 开头多塞 16 字节用户 OOB 所需的空间。
   `ws1508-0100` 就照抄这个尺寸：按最小 ECC 单元（512 字节）算出的最大扇区数
-  乘 `PER_INFO_BYTE`，再加厂商那 16 字节。2K 页 / 1K ECC 步长的话是
-  `4*8+16 = 48` 字节，不是一整页。（「给它一整页」是本文档早先版本的说法，
-  那个做法已经不在补丁里了。）
+  乘 `PER_INFO_BYTE`，再加厂商那 16 字节。8K 页的话是 `16*8+16 = 144` 字节。
   另有一串**转述的二手信息**（「2019 年在 Meson8m2 上移植时报给 Amlogic、
   其 NFC 作者转给了内部 VLSI 团队、一直没有回音，256 字节够用、
   512 字节看不到更多」）：本项目没有复现过，也没有找到可引用的邮件列表存档，
@@ -452,7 +459,7 @@ dmesg | grep -i meson-nand
 | 网口 PHY 复位 | GPIOH_4，低有效 |
 | eMMC | `sdhc`（`meson-mx-sdhc`），BOOT bank 8 线，别名 `mmc1` → `/dev/mmcblk1` |
 | SD 卡槽 | `sdio`（`meson-mx-sdio`），别名 `mmc0` —— **节点从玩客云继承，实际机器一般没有卡槽**，留着无害 |
-| USB | `usb0` @ 0xC9040000，OTG |
+| USB | `usb0` @ 0xC9040000，OTG（默认 host 模式） |
 | CPU 调压 | PWM_D 上的 `pwm-regulator`，860mV~1140mV |
 | 红灯 | GPIOAO_2，触发器 `default-on`（电源指示） |
 | 绿灯 | GPIOAO_3，触发器 `mmc1`（**只反映内置 eMMC 读写**；NAND 版或 U 盘启动时不亮） |
@@ -469,7 +476,7 @@ dmesg | grep -i meson-nand
 | 网口 | ✅ `dwmac-meson`，RMII 100M |
 | USB | ✅ `dwc2`，含 USB 存储 |
 | SD / eMMC | ✅ `meson-mx-sdio` / `meson-mx-sdhc` |
-| 裸 NAND | ⚠️ **实验性**。本项目自带补丁把 meson8/meson8b 加进 `meson_nand.c`，在 S805 实机上能探测到芯片；默认关闭、默认只读。已知的 WS1508 NAND 芯片（海力士 H27UBG8T2C，MLC、8KB 页）驱动会拒绝，UBI 也不收 MLC，所以**装不了系统**。见上文「裸 NAND：能做什么、不能做什么」 |
+| 裸 NAND | ⚠️ **实验性**。本项目自带补丁把 meson8/meson8b 加进 `meson_nand.c`，并针对海力士 H27UBG8T2C 补齐了 M8 `new OOB`（8KB 页）与 `dist6` SLC 模拟（`slc-mode`，UBI 可用 ~1.7GB）；默认关闭、默认只读，完整读写与 NAND 启动仍待实机验证。见上文「裸 NAND：能做什么、不能做什么」 |
 | HDMI | — 内核有 `drm/meson`，但**这块板子没有视频输出**，用不上 |
 | 温度传感 | ⚠️ meson8b 支持有限 |
 | GPU (Mali-450) | ⚠️ lima 驱动，对这机器没什么意义 |

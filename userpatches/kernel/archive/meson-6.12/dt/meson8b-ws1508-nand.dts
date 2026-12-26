@@ -18,13 +18,14 @@
  *
  *   - EXPERIMENTAL. The meson8/meson8b support in
  *     drivers/mtd/nand/raw/meson_nand.c that this dtb switches on has
- *     probed on S805 silicon, but its reads have never been checked
- *     against the vendor's. The one WS1508 NAND chip reported so far
- *     (a Hynix H27UBG8T2C, MLC with 8KiB pages) is declined outright, so
- *     on such a unit there is no /dev/mtd0 at all -- and since that part
- *     is MLC, UBI could not have used it anyway. Where the driver does
- *     attach, reads may come back uncorrectable until the ECC strength
- *     and scrambler settings are confirmed against a vendor dump.
+ *     probed on S805 silicon, and now implements M8 "new OOB" mode for
+ *     >4KiB pages (ws1508-0107) plus the dist6 pairing scheme and
+ *     guarded slc-mode emulation (ws1508-0108) for the Hynix H27UBG8T2C
+ *     (MLC, 8KiB pages) reported in WS1508 units (issue #2). However,
+ *     full ECC read/write round-trips and UBI boot on real silicon have
+ *     NOT been verified yet. Where the driver attaches, reads of
+ *     vendor-written pages may still differ until confirmed against a
+ *     vendor dump.
  *
  *   - Selecting this dtb does not by itself make the box boot from
  *     internal storage; boot_nand in the u-boot environment is what
@@ -52,16 +53,18 @@
  *     vendor "boot" partition with "imgread kernel boot" (the boot_nand
  *     entry in the u-boot environment), and Linux roots on UBI in the
  *     partition below. See the partitions node at the end of this file
- *     for where the line is drawn and why. None of it has run on real
- *     silicon.
+ *     for where the line is drawn and why. None of it has completed an
+ *     end-to-end boot on real silicon yet.
  *
  *   - What this dtb gives you, IF the driver enumerates the chip, is
  *     /dev/mtd0 "vendor" (read-only, the region above) and /dev/mtd1
- *     "ubi". mtd0 is enough to dump the vendor area and compare it
- *     against a vendor dump. Making mtd1 writable needs
- *     meson_nand.allow_write=1 on the kernel command line, and even then
- *     the driver refuses every erase, program, OOB write and mark-bad
- *     below its vendor-region boundary.
+ *     "ubi" (in SLC-emulation mode on paired MLC chips such as
+ *     H27UBG8T2C, giving 1856MiB logical capacity with 1MiB erase blocks,
+ *     or native SLC on SLC chips). mtd0 is enough to dump the vendor
+ *     area and compare it against a vendor dump. Making mtd1 writable
+ *     needs meson_nand.allow_write=1 on the kernel command line, and
+ *     even then the driver refuses every erase, program, OOB write and
+ *     mark-bad below its vendor-region boundary.
  *
  *   - Before the first boot with this dtb, have a working USB Burning
  *     Tool setup. Note that the burning tool restores firmware but not
@@ -107,14 +110,12 @@
 		nand-ecc-mode = "hw";
 
 		/*
-		 * ECC is deliberately not pinned. The fitted part is a Xunlei
-		 * house-marked die (e.g. WS1508CRA10L) whose page and OOB
-		 * sizes are not published, and the vendor's own rule for
-		 * picking a strength -- oobsize / steps >= ecc_bytes + 2 --
-		 * cannot be evaluated without them. Read the geometry off a
-		 * real unit from the "page ... oob ... erase ..." line the
-		 * driver prints at attach time, then add
-		 * nand-ecc-step-size = <1024> and the matching strength here.
+		 * ECC is deliberately not pinned. On Hynix H27UBG8T2C (8KiB
+		 * page, 640B OOB, 32b/1KiB requirement), nand_ecc_choose_conf()
+		 * automatically picks BCH40_1K (70B parity * 8 steps + 16B
+		 * new-OOB user area = 576B <= 640B), matching Amlogic's vendor
+		 * stack. Leaving it unpinned lets other fitted dies pick their
+		 * own strongest valid BCH mode too.
 		 */
 
 		/*
@@ -172,18 +173,18 @@
 		 *
 		 *   0x00000000  4 x 256 = 1024 boot pages, read by the mask
 		 *               ROM (drivers/amlnf/phy/boot_operation.c).
-		 *               2MiB on a 2K-page part.
+		 *               2MiB on a 2K-page part, 8MiB on an 8K-page part.
 		 *   0x00200000  RESERVED_BLOCK_CNT = 48 *good* blocks holding
 		 *               the BBT, the nand config, the u-boot
 		 *               environment and the per-unit nkey/nsec
 		 *               (phynand.h:137, chipenv.c:435-476). 6MiB at
-		 *               128KiB blocks, and it slides one block higher
-		 *               per factory bad block inside the window.
-		 *   0x00800000  the nfcode phy device: the "resource" (4MiB)
+		 *               128KiB blocks (96MiB at 2MiB blocks), and it
+		 *               slides one block higher per factory bad block.
+		 *   above it    the nfcode phy device: the "resource" (4MiB)
 		 *               and "boot" (256MiB) NFTL partitions from
 		 *               uboot/m8b_ws1508/firmware/storage.c, inflated
 		 *               by 1/8 for NFTL spare (phydev.c) -- about
-		 *               292MiB, so ending near 300MiB.
+		 *               292MiB.
 		 *
 		 * Everything in there is reached through a page-level FTL
 		 * that ships only as a prebuilt blob
@@ -191,10 +192,11 @@
 		 * logical-to-physical map in the OOB. Linux cannot read it
 		 * and must not write it.
 		 *
-		 * 384MiB is that ~300MiB with room for bad blocks and for the
-		 * NFTL spare ratio being larger than assumed. It costs 84MiB
-		 * of a 4GiB chip, which is the cheapest possible insurance
-		 * against the one mistake that cannot be undone.
+		 * 384MiB leaves headroom for bad blocks and NFTL spare on a
+		 * 4GiB chip. (Note: on 2MiB-block parts, 8MiB boot + 96MiB
+		 * reserved + ~292MiB nfcode reaches ~396MiB if boot fills all
+		 * 256MiB; our Android boot.img is ~15MiB so live nfcode
+		 * blocks sit well inside 384MiB.)
 		 *
 		 * Above it Linux owns raw MTD. That region falls inside the
 		 * nfdata phy device, and nfdata is the one device the blob's
@@ -233,13 +235,18 @@
 			};
 
 			/*
-			 * 3712MiB. The bootloader says ubi.mtd=ubi and the
-			 * installer looks partitions up by label, so this
-			 * string is load-bearing: renaming it breaks both.
+			 * 3712MiB physical (1856MiB logical in SLC emulation
+			 * on MLC chips with a pairing scheme such as Hynix
+			 * H27UBG8T2C, guarded by ws1508-0108 so native SLC or
+			 * unpaired MLC chips still register cleanly). The
+			 * bootloader says ubi.mtd=ubi and the installer looks
+			 * partitions up by label, so this string is
+			 * load-bearing: renaming it breaks both.
 			 */
 			partition@18000000 {
 				label = "ubi";
 				reg = <0x18000000 0xe8000000>;
+				slc-mode;
 			};
 		};
 	};

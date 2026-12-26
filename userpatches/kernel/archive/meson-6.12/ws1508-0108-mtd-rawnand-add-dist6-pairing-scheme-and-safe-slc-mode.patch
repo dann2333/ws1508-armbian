@@ -1,0 +1,175 @@
+Subject: mtd: rawnand: add dist6 pairing scheme for Hynix 20nm MLC and guard ofpart slc-mode
+
+UBI refuses to attach MTD_MLCNANDFLASH partitions unless they run with
+MTD_SLC_ON_MLC_EMULATION ("slc-mode" in DT), which writes only the lower
+half of each paired-page group and therefore requires the NAND chip's
+exact pairing scheme.
+
+The Hynix H27UBG8T2C fitted in Xunlei WS1508 raw-NAND units (issue #2,
+ID ad d7 94 91 60 44, added in ws1508-0105) and its 8GiB sibling
+H27UCG8T2A (already in nand_ids.c) are Hynix 20nm MLC dies using the
+distance-6 pairing scheme: lower pages 0, 1, 2, 3, 6, 7, 10, 11, ...,
+250, 251 (matching pagelist_hynix256 in Amlogic's vendor driver
+drivers/amlnf/phy/new_nand.c).
+
+Add dist6_pairing_scheme to nand_base.c and register it in nand_hynix.c
+for H27UBG8T2CTR-BC and H27UCG8T2ATR-BC.
+
+Also guard the "slc-mode" DT property in ofpart_core.c so it only sets
+MTD_SLC_ON_MLC_EMULATION when the master device is an MLC NAND with a
+pairing scheme registered.  Otherwise add_mtd_device() returns -EINVAL
+and aborts partition registration altogether on a native SLC chip or on
+an MLC chip whose pairing scheme is not yet known; with this guard, one
+device tree with slc-mode on the "ubi" partition works across all three
+cases (SLC-emulated MLC on H27UBG8T2C, native SLC at full capacity, and
+unpaired MLC registered cleanly so UBI safely refuses it).
+
+---
+diff --git a/drivers/mtd/nand/raw/internals.h b/drivers/mtd/nand/raw/internals.h
+index b7162ced9..a103c3033 100644
+--- a/drivers/mtd/nand/raw/internals.h
++++ b/drivers/mtd/nand/raw/internals.h
+@@ -78,6 +78,7 @@ extern const struct nand_manufacturer_ops toshiba_nand_manuf_ops;
+ 
+ /* MLC pairing schemes */
+ extern const struct mtd_pairing_scheme dist3_pairing_scheme;
++extern const struct mtd_pairing_scheme dist6_pairing_scheme;
+ 
+ /* Core functions */
+ const struct nand_manufacturer_desc *nand_get_manufacturer_desc(u8 id);
+diff --git a/drivers/mtd/nand/raw/nand_base.c b/drivers/mtd/nand/raw/nand_base.c
+index 9958b14d0..0be8814c3 100644
+--- a/drivers/mtd/nand/raw/nand_base.c
++++ b/drivers/mtd/nand/raw/nand_base.c
+@@ -96,6 +96,73 @@ const struct mtd_pairing_scheme dist3_pairing_scheme = {
+ 	.get_wunit = nand_pairing_dist3_get_wunit,
+ };
+ 
++/*
++ * Distance-6 paired-page scheme used by Hynix 20nm/26nm MLC NANDs (including
++ * H27UBG8T2C and H27UCG8T2A, matching pagelist_hynix256 in Amlogic's vendor
++ * driver): pairs (0,4),(1,5), then (2,8),(3,9),(6,12),(7,13),..., ending with
++ * (N-6,N-2),(N-5,N-1).
++ */
++static int nand_pairing_dist6_get_info(struct mtd_info *mtd, int page,
++				       struct mtd_pairing_info *info)
++{
++	int pages_per_eb = mtd->erasesize / mtd->writesize;
++	int lastpage = pages_per_eb - 1;
++
++	if (page < 0 || page > lastpage)
++		return -EINVAL;
++
++	if (page < 4) {
++		info->group = 0;
++		info->pair = page;
++	} else if (page >= lastpage - 3) {
++		info->group = 1;
++		info->pair = (pages_per_eb / 2) - (pages_per_eb - page);
++	} else if (page & 2) {
++		info->group = 0;
++		info->pair = ((page & ~1) / 2) + 1 + (page & 1);
++	} else {
++		info->group = 1;
++		info->pair = ((page & ~1) / 2) - 2 + (page & 1);
++	}
++
++	return 0;
++}
++
++static int nand_pairing_dist6_get_wunit(struct mtd_info *mtd,
++					const struct mtd_pairing_info *info)
++{
++	int pages_per_eb = mtd->erasesize / mtd->writesize;
++	int npairs = pages_per_eb / 2;
++	int page;
++
++	if (info->group < 0 || info->group > 1 ||
++	    info->pair < 0 || info->pair >= npairs)
++		return -EINVAL;
++
++	if (!info->group) {
++		if (info->pair < 2)
++			page = info->pair;
++		else
++			page = ((info->pair & ~1) * 2) - 2 + (info->pair & 1);
++	} else {
++		if (info->pair >= npairs - 2)
++			page = pages_per_eb - 2 + (info->pair - (npairs - 2));
++		else
++			page = ((info->pair & ~1) * 2) + 4 + (info->pair & 1);
++	}
++
++	if (page >= pages_per_eb)
++		return -EINVAL;
++
++	return page;
++}
++
++const struct mtd_pairing_scheme dist6_pairing_scheme = {
++	.ngroups = 2,
++	.get_info = nand_pairing_dist6_get_info,
++	.get_wunit = nand_pairing_dist6_get_wunit,
++};
++
+ static int check_offs_len(struct nand_chip *chip, loff_t ofs, uint64_t len)
+ {
+ 	int ret = 0;
+diff --git a/drivers/mtd/nand/raw/nand_hynix.c b/drivers/mtd/nand/raw/nand_hynix.c
+index c02e50608..fe68bd2a3 100644
+--- a/drivers/mtd/nand/raw/nand_hynix.c
++++ b/drivers/mtd/nand/raw/nand_hynix.c
+@@ -695,6 +695,16 @@ static int h27ucg8t2etrbc_init(struct nand_chip *chip)
+ 	return 0;
+ }
+ 
++static int hynix_20nm_dist6_init(struct nand_chip *chip)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++
++	chip->options |= NAND_NEED_SCRAMBLING;
++	mtd_set_pairing_scheme(mtd, &dist6_pairing_scheme);
++
++	return 0;
++}
++
+ static int hynix_nand_init(struct nand_chip *chip)
+ {
+ 	struct hynix_nand *hynix;
+@@ -712,9 +722,15 @@ static int hynix_nand_init(struct nand_chip *chip)
+ 	nand_set_manufacturer_data(chip, hynix);
+ 
+ 	if (!strncmp("H27UCG8T2ATR-BC", chip->parameters.model,
+-		     sizeof("H27UCG8T2ATR-BC") - 1))
++		     sizeof("H27UCG8T2ATR-BC") - 1)) {
+ 		chip->ops.choose_interface_config =
+ 			h27ucg8t2atrbc_choose_interface_config;
++		hynix_20nm_dist6_init(chip);
++	}
++
++	if (!strncmp("H27UBG8T2CTR-BC", chip->parameters.model,
++		     sizeof("H27UBG8T2CTR-BC") - 1))
++		hynix_20nm_dist6_init(chip);
+ 
+ 	if (!strncmp("H27UCG8T2ETR-BC", chip->parameters.model,
+ 		     sizeof("H27UCG8T2ETR-BC") - 1))
+diff --git a/drivers/mtd/parsers/ofpart_core.c b/drivers/mtd/parsers/ofpart_core.c
+index 321002a1d..1d2bee44c 100644
+--- a/drivers/mtd/parsers/ofpart_core.c
++++ b/drivers/mtd/parsers/ofpart_core.c
+@@ -170,8 +170,13 @@ static int parse_fixed_partitions(struct mtd_info *master,
+ 		if (of_property_read_bool(pp, "lock"))
+ 			parts[i].mask_flags |= MTD_POWERUP_LOCK;
+ 
+-		if (of_property_read_bool(pp, "slc-mode"))
+-			parts[i].add_flags |= MTD_SLC_ON_MLC_EMULATION;
++		if (of_property_read_bool(pp, "slc-mode")) {
++			if (master->type == MTD_MLCNANDFLASH && master->pairing)
++				parts[i].add_flags |= MTD_SLC_ON_MLC_EMULATION;
++			else if (master->type == MTD_MLCNANDFLASH)
++				pr_warn("%s: ignoring slc-mode on partition %s: no pairing scheme for this MLC chip\n",
++					master->name, parts[i].name ?: pp->name);
++		}
+ 
+ 		i++;
+ 	}

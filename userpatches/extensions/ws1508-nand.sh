@@ -5,9 +5,10 @@
 # The driver this turns on is the meson8/meson8b support added by the
 # ws1508-01xx-mtd-rawnand-* patches in
 # userpatches/kernel/archive/meson-6.12. On S805 silicon it has probed and
-# read chip IDs on two boards (issues #1 and #2); its data path is still
-# unverified, and the one WS1508 NAND chip reported so far (a Hynix
-# H27UBG8T2C: MLC, 8KiB pages) is one it declines to drive.
+# read chip IDs on two boards (issues #1 and #2); ws1508-0107/0108 add M8
+# "new OOB" mode (>4KiB pages) and dist6 SLC-emulation pairing for the
+# Hynix H27UBG8T2C fitted in WS1508, though the data path and NAND boot
+# remain unverified on real silicon.
 #
 # Nothing here changes what an eMMC unit does: the module only ever binds
 # if the running device tree has an enabled amlogic,meson8b-nfc node, and

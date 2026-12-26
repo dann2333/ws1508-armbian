@@ -5,14 +5,15 @@
 由 GitHub Actions 全自动编译，**开机自启 SSH**。
 
 - **eMMC 版机器**：可以直刷内置存储，拔掉 U 盘照样开机。
-- **NAND 版机器**：直刷引导（U-Boot），系统跑在 U 盘上。
-  内置 NAND 装不了系统 —— 实测芯片是 MLC，见下面「NAND 版：内置 NAND 的现状」。
+- **NAND 版机器**：直刷引导（U-Boot），系统跑在 U 盘上（已验证用法）。
+  内置 NAND（实测海力士 H27UBG8T2C，MLC 8KB 页）现已补齐 M8 new-OOB 与
+  SLC 模拟支持，但尚未经实机读写验证，见下面「NAND 版：内置 NAND 的现状」。
 - **已经装好的机器**：用 `apt` 升级，内核和设备树一起更新，**不用重刷**，
   见 [`docs/upgrading.md`](docs/upgrading.md)。
 
 > WS1508 同时存在 **NAND** 和 **eMMC** 两种版本（连同一块 v1.1 主板都有两种），
 > 本项目对两种都做了适配：eMMC 版可以完全跑在内置存储上，
-> NAND 版用本项目的引导从 U 盘启动。
+> NAND 版推荐使用本项目的引导从 U 盘启动（内置 NAND 支持仍处实验验证阶段）。
 
 ---
 
@@ -122,49 +123,52 @@ ssh root@<设备IP>        # 也可以试 ssh root@ws1508.local
 
 ## NAND 版：内置 NAND 的现状
 
-**结论：NAND 版用本项目的引导从 U 盘启动，这就是正式用法。内置 NAND 装不了系统。**
+**结论：目前推荐且已验证的正式用法仍是「刷引导 + 从 U 盘启动」。**
+内置 NAND 的两处硬阻塞已补齐驱动代码，但完整读写和内置启动尚未经过实机验证，
+因此仍属于实验性功能。
 
 第一份来自真实 WS1508 NAND 版的报告（[issue #2](../../issues/2)）给出了芯片：
 海力士 **H27UBG8T2C**（ID `ad d7 94 91 60 44`），32Gbit **MLC**，
-**8KB 页** + 640 字节 OOB，2MB 擦除块。这一颗芯片同时卡死了两条路：
+**8KB 页** + 640 字节 OOB，2MB 擦除块。此前这颗芯片卡死了两条路，现在已经按厂商源码补齐：
 
-- **UBI 拒绝挂载 MLC NAND**（`drivers/mtd/ubi/build.c`）。
-  本项目原本的设计是 Linux 用 UBI/UBIFS 占芯片后半段做根文件系统，在 MLC 上这条路不存在。
-- **主线 `meson_nand` 在 S805 上读不了大于 4KB 的页**：厂商代码给这种芯片用的是
-  控制器的「new OOB」布局，驱动没实现，所以会直接拒绝挂载。
+- **M8 控制器的「new OOB」模式（`ws1508-0107`）**：
+  厂商驱动对大于 4KB 页的芯片置位 `NFC_REG_CFG` 的 `3 << 26`，将 16 字节用户 OOB 放在
+  `info_buf` 开头并把各扇区 ECC 状态往后偏移 16 字节。现在主线 `meson_nand` 已实现该模式，
+  可以驱动 8KB 页（`BCH40/1K` + 加扰器），不再因 `page > 4096` 直接拒绝。
+  16KB 页芯片（如 issue #1 的 SanDisk，页+OOB 超过 16383 字节硬件 raw 上限）仍然拒绝。
+- **MLC 的 SLC 模拟模式（`ws1508-0108`）**：
+  UBI 拒绝直接挂载原始 MLC，但允许挂载启用 `MTD_SLC_ON_MLC_EMULATION`（`slc-mode`）的分区
+  —— 只写配对页中的下页，容量减半。`ws1508-0108` 补上了海力士 20nm MLC 的 `dist6` 配对页表
+  （与厂商 `pagelist_hynix256` 逐页一致），并在 `ofpart_core.c` 里做了保护（仅对有配对表的 MLC
+  生效，不影响 SLC 或未知 MLC 芯片）。在 H27UBG8T2C 上，`ubi` 分区会以 SLC 模拟运行，可用空间约 **1.7GB**。
 
-另一台 S805 盒子（MXQ，[issue #1](../../issues/1)）上的数据是同一个结论：
-那台是 16KB 页的 SanDisk MLC。这一代电视盒子用的基本都是大页 MLC。
-两份报告也确认了驱动本身在 S805 上**能跑**：时钟、引脚复用、复位和读 ID 都对。
+另一台 S805 盒子（MXQ，[issue #1](../../issues/1)）和 WS1508（[issue #2](../../issues/2)）
+两份实机报告已确认驱动在 S805 上能跑通时钟、引脚复用、复位和读 ID。
 
-### 这次修掉的问题
+### 安全防线（全部保留）
 
-旧内核会把 H27UBG8T2C **误认成 4KB 页**（主线的海力士 ID 解码对这颗 20nm 料算错了，
-页大小和 OOB 都只算出一半，正好绕过了上面那道「大于 4KB 就拒绝」的检查）。
-驱动于是带着错误的几何参数挂载上去；如果再加了 `meson_nand.allow_write=1`
-并运行安装脚本，擦写命令会落到**另外的物理块**上，地址超出芯片的部分还可能绕回芯片开头，
-也就是厂商引导和元数据所在的位置。驱动自带的写保护是按同一套错误参数算的，拦不住。
+旧版本曾因主线海力士 ID 解码误把 H27UBG8T2C 算成 4KB 页，导致在 `meson_nand.allow_write=1`
+下擦写落到错误的物理块上。以下防线全部保留：
 
-现在：
+- 默认设备树不启用 NAND 控制器；切换到 `meson8b-ws1508-nand.dtb` 后驱动默认**只读**
+  （需显式加 `meson_nand.allow_write=1` 才放行写入）；
+- `ws1508-0105` 按完整 ID 正确识别 H27UBG8T2C（8KB 页 / 640B OOB）；
+- `ws1508-0106` 在芯片要求的 ECC 强度控制器放不下时一律只读，`allow_write=1` 也不放行；
+- `ws1508-0102` 强制保护厂商引导与保留区，`vendor` 分区（前 384MiB）在设备树里也写死只读；
+- `ws1508-install-to-nand` 在擦除前仍会检查分区是否已进入 SLC 模拟（`0x4000`）且可写，遇到未配对 MLC 或只读 MTD 直接退出。
 
-- 内核按完整 ID 正确识别这颗芯片（8KB 页），驱动随即拒绝挂载，不会再有可写的 MTD；
-- 芯片要求的 ECC 强度这个控制器满足不了时（误识别的典型症状），驱动一律只读，
-  `allow_write=1` 也不放行；
-- `ws1508-install-to-nand` 在擦除任何东西之前就拒绝 MLC 芯片和只读的 MTD；
-- 驱动的挂载日志会打印芯片完整 ID，方便以后定位型号。
-
-**如果你在旧版本上跑过 `ws1508-install-to-nand`：** 内置 NAND 的厂商区可能被写坏了一部分。
+**如果你在更早的旧版本上跑过 `ws1508-install-to-nand`：** 内置 NAND 的厂商区可能被写坏了一部分。
 机器只要还能正常进 U-Boot 从 U 盘启动，就不影响使用；如果引导坏了，
 按 [`docs/flashing.md`](docs/flashing.md) 用 USB Burning Tool（勾「擦除 flash」）重刷引导即可。
 
-### 那「从内置 NAND 启动」的代码呢
+### 「从内置 NAND 启动」的现状
 
-U-Boot 里的 `boot_nand`、`scripts/make-nand-image.sh`、`ws1508-install-to-nand`
-都还在仓库里，留给万一存在的「SLC、页不大于 4KB」的机器，
-但 NAND 安装包已经不再随 Release 发布。真正能让这类盒子从内置 NAND 跑主线系统的路，
-是把厂商的 `amlnf` 驱动连同 NFTL 二进制移植到新内核（RK3229 上有人这样做成过，
-见 issue #1），目前没有人做。设计细节和来龙去脉见 [`docs/hardware.md`](docs/hardware.md)
-和 [`docs/development.md`](docs/development.md)。
+U-Boot 里的 `boot_nand`、`scripts/make-nand-image.sh`、`ws1508-install-to-nand` 都在仓库里，
+每次 CI 构建也会把实验性的 `ws1508-nand.burn.img` 传到 Actions Artifacts。
+但在有实机确认 `new OOB` 读写、ECC 和 UBIFS 启动全部正常之前，**NAND 安装包暂不随 Release 发布**。
+有实机愿意测试的同学可以先切到 `meson8b-ws1508-nand.dtb`（保持默认只读），
+跑 `ws1508-info` 和 `ws1508-nand-probe` 把 `dmesg` 贴到 issue 里。
+设计细节和未验证项见 [`docs/hardware.md`](docs/hardware.md) 和 [`docs/development.md`](docs/development.md)。
 
 ### 为什么社区的直刷包说「只支持 eMMC」
 
@@ -245,14 +249,18 @@ userpatches/
   bootenv/ws1508.txt          /boot/armbianEnv.txt 模板
   kernel/archive/meson-6.12/
     0000.patching_config.yaml 让 Armbian 自动把 dts 塞进内核并改 Makefile
-    dt/meson8b-ws1508.dts     设备树（已修正内存为 512MB / 基址 0、网口为 RMII）
-    dt/meson8b-ws1508-nand.dts  裸 NAND 版设备树（实验性，默认不用）
+    dt/meson8b-ws1508.dts     设备树（512MB 内存 / 基址 0、RMII 网口、USB OTG/Host 修复）
+    dt/meson8b-ws1508-nand.dts  裸 NAND 版设备树（实验性，默认不用；ubi 分区带 slc-mode）
+    0052-*.patch / 0057-*.patch / fix-CVE-2026-98432.patch
+                              适配 Linux 6.12.123 的 Armbian 同名补丁覆盖
     ws1508-0100..0102-*.patch 给 meson_nand.c 加 meson8/meson8b 支持的内核补丁
                               （DMA info 缓冲区定尺 / SoC 支持 / 厂商区写保护）
     ws1508-0103-*.patch       dt-bindings: amlogic,meson-nand.yaml 加两个 compatible
     ws1508-0104-*.patch       arch/arm/boot/dts/amlogic/meson8b.dtsi 加 NFC 节点和引脚
     ws1508-0105-*.patch       nand_ids.c 按完整 ID 收录海力士 H27UBG8T2C（主线把它误认成 4KB 页）
     ws1508-0106-*.patch       ECC 满足不了芯片要求时强制只读；日志打印芯片完整 ID
+    ws1508-0107-*.patch       meson_nand.c 实现 M8「new OOB」模式（支持 >4KB 页）并修正读前 info DMA 清零
+    ws1508-0108-*.patch       海力士 20nm MLC dist6 配对页表 + ofpart slc-mode 安全守卫
   extensions/ws1508-nand.sh   打开 MTD / 裸 NAND 的内核配置
                               （编译时带 WS1508_NAND_SLUB_DEBUG=yes 可加 SLUB 调试）
   extensions/ws1508-bsp.sh    把 ws1508-* 工具放进板级支持包，写 apt pin，给镜像开更新通道
@@ -260,10 +268,10 @@ userpatches/
   overlay/ws1508-info         报告机器型号、存储类型、更新通道状态
   overlay/ws1508-apt-setup    开启 / 修复 apt 更新通道和 pin（老设备从 Release 下载 .sh 版）
   overlay/ws1508-install-to-emmc  在机器上把系统装进 eMMC（自己写 MBR）
-  overlay/ws1508-install-to-nand  装进内置 NAND（实验性；MLC 芯片会直接拒绝）
+  overlay/ws1508-install-to-nand  装进内置 NAND（实验性；未配对 MLC 会直接拒绝）
   overlay/ws1508-nand-probe   裸 NAND 只读诊断 / dump 工具
 scripts/
-  common.sh                   共用配置（U-Boot 固定 commit；Armbian 跟最新 main）
+  common.sh                   共用配置（U-Boot 与 Armbian 均固定到验证过的 commit）
   build-uboot.sh              编译 U-Boot 并打包引导刷机包
   build-armbian.sh            调用 armbian/build 编译镜像（给每次构建的包打上递增版本号）
   make-burn-image.sh          合成完整直刷镜像
@@ -287,6 +295,8 @@ docs/
 - hzyitc —— 最早的玩客云主线移植与 `meson8b-ws1508.dts` 原始作者
 - [lunatickochiya/Matrix-Action-Openwrt](https://github.com/lunatickochiya/Matrix-Action-Openwrt)
   —— WS1508 的 OpenWrt 移植与设备树
+- [@kqkq](https://github.com/kqkq)（[#3](../../issues/3) / [#4](../../pull/4)）——
+  定位并修复了 WS1508 的 USB OTG / Host 模式设备树配置问题
 - [@SoraKasvgano](https://github.com/SoraKasvgano)（[#2](../../issues/2)）——
   第一份真实 WS1508 NAND 版的数据，查出了内核对海力士 H27UBG8T2C 的误识别
 - [@eloirotava](https://github.com/eloirotava)（[#1](../../issues/1)）——

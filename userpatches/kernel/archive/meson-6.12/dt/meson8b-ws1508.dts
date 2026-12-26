@@ -454,22 +454,15 @@
 /*
  * The single USB 2.0 port, which doubles as the Amlogic USB burning port.
  *
- * The port ends up host-only under Linux, which is what we want for USB
- * mass storage; flashing happens from the ROM and u-boot, before Linux is
- * running, so nothing here needs gadget mode.
- *
- * The dr_mode below is inherited from the community DTS and is inert:
- * of_usb_get_dr_mode_by_phy() reads dr_mode from the *controller* node
- * that references the phy, never from the phy node itself, and
- * meson.dtsi already sets dr_mode = "host" on usb0. It is kept rather
- * than "corrected" onto &usb0 on purpose -- doing that would send
- * phy_meson8b_usb2_power_on() down its OTG path and skip the IDDQ clear
- * and ACA handling that the host path performs, which is a real
- * behaviour change and not the cleanup it looks like.
+ * meson.dtsi defaults &usb0 to dr_mode = "host", which makes
+ * phy_meson8b_usb2_power_on() run ACA ID-pin detection and fail with
+ * "USB ID detect failed!" (-EINVAL) on a Type-A port whose ID pin floats
+ * (issue #3). Configure &usb0 as OTG with usb-role-switch defaulting to
+ * host (matching Armbian's OneCloud WS1608 DTS): the PHY skips the failing
+ * ACA check while dwc2 forces host mode via role-switch-default-mode.
  */
 &usb0_phy {
 	status = "okay";
-	dr_mode = "otg";
 };
 
 &usb0 {

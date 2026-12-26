@@ -81,7 +81,7 @@ for want in linux-image linux-dtb armbian-bsp-cli-ws1508; do
 	[[ "${found}" == yes ]] || die "No ${want} package in ${DEBS}; the repository would be incomplete."
 done
 
-cd "${APTDIR}"
+cd "${APTDIR}" || exit 1
 
 # apt resolves Filename against the source URI. apt-ftparchive writes it
 # as "./name"; strip that so every request is a plain name under the

@@ -142,8 +142,9 @@ if grep -qw "${SYS##*/}" /proc/mtd && [ -r "${SYS}/flags" ]; then
 	printf '  %-11s %s\n' flags "$(cat "${SYS}/flags")"
 fi
 
-# 0x400 = MTD_WRITEABLE. Two independent things clear it, so report both
-# rather than letting one mask the other:
+# 0x400 = MTD_WRITEABLE, 0x4000 = MTD_SLC_ON_MLC_EMULATION. Two independent
+# things clear MTD_WRITEABLE, so report both rather than letting one mask
+# the other:
 #
 #   - the module parameter, which is the driver's global read-only default
 #   - the device tree, which marks the "vendor" partition read-only for
@@ -151,10 +152,13 @@ fi
 #     allow_write=1 set and mtd1 wide open.
 allow_write=$(cat /sys/module/meson_nand/parameters/allow_write 2>/dev/null || echo '?')
 echo "  meson_nand.allow_write = ${allow_write}  (module-wide switch)"
+if [ -r "${SYS}/flags" ] && [ $(( $(cat "${SYS}/flags") & 0x4000 )) -ne 0 ]; then
+	echo "  -> SLC emulation on MLC is active on mtd${MTD_NR} (lower pages only; size/erasesize halved)."
+fi
 if [ -r "${SYS}/flags" ] && [ $(( $(cat "${SYS}/flags") & 0x400 )) -eq 0 ]; then
-	echo "  -> mtd${MTD_NR} is read-only. That is either the driver default"
-	echo "     or the device tree marking this partition read-only; the"
-	echo "     line above says which."
+	echo "  -> mtd${MTD_NR} is read-only. That is either the driver default,"
+	echo "     insufficient ECC for the chip, or the device tree marking this"
+	echo "     partition read-only; the line above and dmesg say which."
 else
 	echo "  -> WRITABLE. meson_nand.allow_write=1 is in effect. Erase,"
 	echo "     program, OOB write and mark-bad are still refused below the"

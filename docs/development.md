@@ -159,19 +159,20 @@ WS1508（单颗 x16，512MB）实测落在 `16 bit mode lane0+1` + `512MB`，
 ## 设备树
 
 `userpatches/kernel/archive/meson-6.12/dt/meson8b-ws1508.dts`
-基于 hzyitc / lunatickochiya 的社区版本，改了三处：
+基于 hzyitc / lunatickochiya 的社区版本，主要改了以下几处：
 
 | 改动 | 原因 |
 |---|---|
 | `memory` 节点 1GB → 512MB | 原版是从玩客云复制时漏改的，见 `hardware.md` |
 | `memory` 基址 `0x40000000` → `0x00000000` | 所有主线 meson8b 板子都写 0x40000000，但那个值从来没生效过（引导总会重写）。真实基址是 0，见下 |
+| `&usb0` 加 `dr_mode = "otg"` + `usb-role-switch` + `role-switch-default-mode = "host"` | 原版把 `dr_mode` 错写在 `&usb0_phy` 上，导致 `&usb0` 走默认 host 模式并在浮空 ID 脚上触发 `phy-meson8b-usb2` 的 ACA 检测报错 `-EINVAL`（issue #3 / PR #4，感谢 `@kqkq`） |
 | 蓝灯触发器换成 `heartbeat` | 原版是 `usb-host`；`heartbeat` 让没串口时也能看出内核死没死 |
 | 去掉 `RTL8211F` 注释 | 那是玩客云的千兆 PHY，WS1508 是 RMII 百兆，注释会误导人 |
 
 保留不动的：RMII 网口配置、`&sdhc` eMMC、`&sdio` SD 卡槽、
-`usb0` OTG、PWM 调压 —— 这些社区版本是对的。
+PWM 调压 —— 这些社区版本是对的。
 
-### 接入 Armbian 的方式
+### 接入 Armbian 与固定 6.12 LTS 版本的方式
 
 没有写 `.patch` 文件，而是用 Armbian 自带的设备树自动打补丁器：
 
@@ -191,13 +192,20 @@ userpatches/kernel/archive/meson-6.12/
 > 注意 config 变量是 `CONFIG_MACH_MESON8` 而不是 `MESON8B`：
 > 内核里 meson8b 的板子全挂在 MESON8 这个符号下面。
 
+Armbian 上游的 `meson_common.inc` 目前把 `meson` 家族的 `current` 分支钉在较旧的
+`tag:v6.12.28`。本项目在 `userpatches/config/boards/ws1508.conf` 里通过
+`post_family_config_branch_current__ws1508_kernel()` 把内核升级到更新的 6.12 LTS 标签
+（当前 `tag:v6.12.123`），并在 `userpatches/kernel/archive/meson-6.12/` 下提供对应的
+同名补丁覆盖（刷新随上游 Hz 单位改造冲突的 `0052` / `0057`，并用 0 字节覆盖文件跳过已合入
+主线的 `fix-CVE-2026-98432.patch`）。
+
 `KERNELPATCHDIR` 是 Armbian 按 `archive/${LINUXFAMILY}-${KERNEL_MAJOR_MINOR}`
 推出来的，也就是 `archive/meson-6.12`。
 如果哪天 Armbian 把 meson 家族的内核换了版本，这个目录就不会被读到，
 dtb 会**悄无声息地**从镜像里消失。`scripts/build-armbian.sh` 会检测
 上游实际配置的版本，把 `0000.patching_config.yaml` 和
 `dt/meson8b-ws1508.dts` 镜像到新目录，同时打印警告。
-**只搬这两样**：那 5 个 `.patch` 和 NAND 版 dts 都留在原地，
+**只搬这两样**：`meson-6.12/` 下的 `.patch` 文件和 NAND 版 dts 都留在原地，
 理由见下面「镜像里做的验证」。
 
 ---
@@ -267,7 +275,7 @@ DRAM 基址是 `0x00000000`，不是设备树里写的 `0x40000000`：
 > 内核版本被上游改掉时，那条镜像分支只搬两样东西：
 > `0000.patching_config.yaml` 和 `dt/meson8b-ws1508.dts`。
 >
-> - 那 5 个 `.patch` 不搬：6.12 的上下文套到别的内核上，Armbian 的打补丁工具
+> - `meson-6.12/` 下的 `.patch` 不搬：6.12 的上下文套到别的内核上，Armbian 的打补丁工具
 >   会把打不上当致命错误，整个构建挂掉。
 > - `dt/meson8b-ws1508-nand.dts` 也不搬，而且这一条是**必须**的：那个文件开头
 >   就引用 `&nfc`，而这个 label 是 `ws1508-0104` 打进 `meson8b.dtsi` 才有的 ——
@@ -434,7 +442,7 @@ eMMC 版刷完 `.burn.img`、拔掉 U 盘、通电，等 2 分钟：
 单独列一节，因为它比上面几条加起来都大。涉及的文件：
 
 ```
-userpatches/kernel/archive/meson-6.12/ws1508-0100..0106-*.patch
+userpatches/kernel/archive/meson-6.12/ws1508-0100..0108-*.patch
 userpatches/kernel/archive/meson-6.12/dt/meson8b-ws1508-nand.dts
 userpatches/extensions/ws1508-nand.sh
 userpatches/overlay/ws1508-nand-probe
@@ -447,21 +455,26 @@ userpatches/overlay/ws1508-install-to-nand
   （WS1508）上时钟、引脚复用、复位、读 ID 都正确，WS1508 那台上擦写命令也执行成功。
 - WS1508 NAND 版的闪存是海力士 **H27UBG8T2C**：MLC、8KB 页、640 字节 OOB
   （ID `ad d7 94 91 60 44`，厂商 `amlnf/phy/id_table.c` 的 C revision 条目）。
-  UBI 不收 MLC，驱动不支持 M8 的「new OOB」大页布局 —— 这颗芯片上
-  内置 NAND 的根文件系统这条路不存在。
-- 主线 `nand_hynix.c` 把这颗芯片解码成 4KB 页 / 128 OOB（把 ID 原样喂进
+  `ws1508-0107` 已按厂商 `hw_controller.c` / `boot_operation.c` 实现 M8 大于 4KB 页的
+  `new OOB` 布局（`NFC_REG_CFG` 的 `3 << 26`，`info_buf[0..1]` 存 16 字节用户 OOB、
+  ECC 状态从 `info_buf[2]` 起，读前清零 `info_buf` 并用 `DMA_BIDIRECTIONAL` 刷出非一致 ARM
+  缓存）；`ws1508-0108` 补上了海力士 20nm MLC 的 `dist6` 配对页表（与厂商
+  `pagelist_hynix256` 逐页一致）和 `ofpart_core.c` 的 `slc-mode` 安全守卫，使 `ubi` 分区在
+  H27UBG8T2C 上进入 `MTD_SLC_ON_MLC_EMULATION`（容量/擦除块减半，UBI 可用 ~1.7GB）。
+- 主线 `nand_hynix.c` 原本把这颗芯片解码成 4KB 页 / 128 OOB（把 ID 原样喂进
   `hynix_nand_decode_id()` 的逐行转写能复现报告里的全部四个数）。
   这个误识别绕过了驱动「页大于 4KB 就拒绝」的检查，也让厂商区写保护失效：
   内核按 4KB 页算的行地址，芯片按 8KB 页理解，擦除块 E 实际落在 2E，
   一半以上的地址越过芯片末尾。用户在 `allow_write=1` 下跑了安装脚本，
   擦写就落在了这些位置上。`ws1508-0105` 按完整 ID 修正识别，
   `ws1508-0106` 在 ECC 满足不了芯片要求时（误识别的典型症状）一律只读，
-  `ws1508-install-to-nand` 擦除前先拒绝 MLC 和只读 MTD。
+  `ws1508-install-to-nand` 擦除前先拒绝未启用 SLC 模拟的 MLC 和只读 MTD。
 
 **还不知道的：**
 
-- 驱动读回厂商写过的页对不对 —— 没人拿驱动读出来的页和厂商栈读的同一页比过。
-  在「SLC、页 ≤4KB」的芯片上才有机会验证，目前没见过这样的 WS1508。
+- **M8 `new OOB` 的完整读写与 `dist6` SLC 模拟尚未经实机验证** —— 没人拿
+  `ws1508-0107` / `ws1508-0108` 在 S805 实机上对比过驱动读出的页和厂商栈读出的同一页，
+  也没有实机完成过 `ws1508-install-to-nand` + `ws1508-nand.burn.img` 从内置 NAND 启动。
 - **中断号是未知的，所以设备树里根本没写。** `ws1508-0104` 加进
   `meson8b.dtsi` 的 nfc 节点没有 `interrupts` 属性：没有任何主线、
   非主线或厂商设备树给过这个控制器一个 GIC 号，厂商 m8 驱动无条件
@@ -473,20 +486,18 @@ userpatches/overlay/ws1508-install-to-nand
   想把这个号定下来的人，路径是：在自己的 `.dts` 里给 nfc 节点加一条
   `interrupts`，再带 `meson_nand.use_irq_rb=1` 启动，然后看
   `/proc/interrupts` 的计数——涨了才算证据。
-- **ECC 强度和加扰器设置有没有和厂商写进去的一致，未知。**
-  设备树里 ECC 是故意没写死的。在对上之前，用硬件 ECC 读厂商写过的页
-  返回不可纠正错误，是**预期结果**，不是「闪存坏了」也不一定是「驱动坏了」。
+- **ECC 强度和加扰器设置有没有和厂商写进去的完全一致，仍待实机确认。**
+  按推算，H27UBG8T2C（8KB 页 / 640B OOB）在 `meson_nand` 和厂商 `hw_controller.c`
+  两边都会选出 `BCH40/1K` + `ran_mode = 1` + `new_oob = 1`，但是否能无误纠出厂商写过的页
+  仍需实机验证。在对上之前，用硬件 ECC 读厂商写过的页返回不可纠正错误不能直接当成「闪存坏了」。
 - **`ws1508-0100` 处理的那个 info DMA 写越界，至今没有官方解释。**
   能拿出来的证据只有一条，而且是 Amlogic 自己的代码：他们的 m8 驱动给这个
   缓冲区留了 16 字节余量 ——
   `buf_size = (flash->pagesize / controller->ecc_unit) * PER_INFO_BYTE;`
   紧跟着 `buf_size += 16;`（`work/uboot-nand/drivers/amlnf/phy/chip.c:233-234`）。
-  厂商在自己的硅片上给自己的分配打了这个补丁，这就是怀疑主线那份「按
-  `nand->ecc.steps` 精确分配」会被控制器写出界的理由。
+  这 16 字节正是 M8 `new OOB` 模式前置 16 字节用户 OOB 所需的空间。
   所以补丁照抄这个尺寸，不多不少：按最小 ECC 单元 512 字节算出的最大扇区数
-  乘 `PER_INFO_BYTE`，再加那 16 字节。2K 页 / 1K ECC 步长是
-  `4*8+16 = 48` 字节。（本文档早先版本写的「给它一整页」是错的，
-  那个做法已经不在补丁里了。）
+  乘 `PER_INFO_BYTE`，再加那 16 字节。8K 页是 `16*8+16 = 144` 字节。
   另有一串**转述的二手信息**（「2019 年在 Meson8m2 上移植时报给 Amlogic、
   其 NFC 作者转给了内部 VLSI 团队、一直没有回音，256 字节够用、
   512 字节看不到更多」）：本项目没有复现过，找不到可引用的邮件列表存档，
@@ -500,9 +511,9 @@ userpatches/overlay/ws1508-install-to-nand
   下限管不到。主防线是 `ws1508-0106` 的 ECC 检查。
 - 从内置 NAND 启动这条路（芯片按物理位置切开：厂商 NFTL 拿前 384MiB，
   Linux 拿剩下的做 UBI；依据是 blob 的 `amlnf_logic_init()` 在 flag=0 时
-  跳过 `nfdata`）代码还在，但在已知芯片上走不通，NAND 安装包也不再随 Release
-  发布。能让这类盒子从内置 NAND 跑主线系统的路，是把厂商 `amlnf` 连同 NFTL
-  blob 移植到新内核（issue #1 里提到 RK3229 上的先例），目前没人做。
+  跳过 `nfdata`）已经随 `ws1508-0107/0108` 打通了 H27UBG8T2C 所需的软件链路，
+  但在有实机验证完整读写和启动前，NAND 安装包暂只保留在 Actions Artifacts，
+  不随 Release 发布。
 
 这就是为什么这部分**默认关闭、默认只读**，而且需要用户在
 `armbianEnv.txt` 里手动加一行才生效。

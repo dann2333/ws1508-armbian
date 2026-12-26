@@ -45,18 +45,19 @@
 #
 #   - the driver probes and talks to the chip on S805 silicon;
 #   - that unit carries a Hynix H27UBG8T2C, which is MLC with 8KiB pages.
-#     UBI refuses to attach MLC NAND at all (drivers/mtd/ubi/build.c), and
-#     this driver cannot read 8KiB pages on the M8 family, so on that unit
-#     this script has nothing it can do.
+#     ws1508-0107 implements the M8 "new OOB" layout for >4KiB pages and
+#     ws1508-0108 attaches the dist6 pairing scheme so the "ubi" partition
+#     can run in MTD_SLC_ON_MLC_EMULATION ("slc-mode", lower pages only,
+#     ~1.7GiB usable), which UBI accepts.
 #
 # Kernels before the fix for that report mis-read the chip as 4KiB pages,
 # attached anyway, and with meson_nand.allow_write=1 let this script erase
-# blocks other than the ones it named. The checks below refuse an MLC part,
-# and refuse any MTD the driver has left read-only, BEFORE anything is
-# erased -- the driver now keeps the flash read-only whenever the ECC it
-# can fit falls short of what the chip asks for, which is how that
-# mis-read shows itself. No unit has yet completed an install, and the
-# recovery path is still a USB stick.
+# blocks other than the ones it named. The checks below still refuse any
+# MLC partition without SLC emulation, and refuse any MTD the driver has
+# left read-only, BEFORE anything is erased -- the driver keeps the flash
+# read-only whenever the ECC it can fit falls short of what the chip asks
+# for, which is how a mis-read shows itself. No unit has yet completed an
+# install on real silicon, and the recovery path is still a USB stick.
 
 set -euo pipefail
 
@@ -110,17 +111,22 @@ MTD_SYS="/sys/class/mtd/mtd${MTD_UBI_NR}"
 MTD_TYPE="$(cat "${MTD_SYS}/type" 2>/dev/null || echo unknown)"
 MTD_FLAGS=$(( $(cat "${MTD_SYS}/flags" 2>/dev/null || echo 0) ))
 
-# UBI will not attach MLC NAND: ubi_attach_mtd_dev() refuses an
+# UBI will not attach raw MLC NAND: ubi_attach_mtd_dev() refuses an
 # MTD_MLCNANDFLASH device unless it runs in SLC-emulation mode
 # (MTD_SLC_ON_MLC_EMULATION, 0x4000), which needs a partition marked
-# slc-mode and a pairing scheme this driver does not provide. Checking it
-# here, rather than letting ubiattach find out, is the difference between
-# refusing and erasing the whole partition first.
+# slc-mode and a known pairing scheme for the fitted chip (ws1508-0108
+# provides dist6 for Hynix H27UBG8T2C / H27UCG8T2A). Checking it here,
+# rather than letting ubiattach find out, is the difference between
+# refusing an unsupported MLC chip and erasing the whole partition first.
 if [ "${MTD_TYPE}" = "mlc-nand" ] && [ $(( MTD_FLAGS & 0x4000 )) -eq 0 ]; then
-	die "This unit's NAND is MLC, and UBI refuses to attach MLC flash.
-The internal-NAND root filesystem cannot work on it. Nothing has been
-erased. Keep running from the USB stick -- that is the supported setup
-for raw-NAND units. (The Hynix H27UBG8T2C reported on these boxes is MLC.)"
+	die "This unit's NAND is MLC without SLC emulation enabled, and UBI refuses
+to attach raw MLC flash. Nothing has been erased. Keep running from the USB
+stick -- that is the supported setup for raw-NAND units."
+fi
+
+MTD_MODE="${MTD_TYPE}"
+if [ $(( MTD_FLAGS & 0x4000 )) -ne 0 ]; then
+	MTD_MODE="SLC emulation on MLC (lower pages only)"
 fi
 
 STORE="$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^ws1508\.store=//p' | head -1)"
@@ -187,6 +193,7 @@ cat <<EOF
   This will ERASE ${MTD} ("${MTD_LABEL_UBI}", ${MTD_MIB}MiB of internal NAND)
   and copy the running system onto it as a UBIFS volume.
 
+    mode          ${MTD_MODE}
     erase block   ${MTD_EB} bytes
     page          ${MTD_PAGE} bytes
     UBI volume    ${UBI_VOL}, roughly ${AVAIL_MIB}MiB usable

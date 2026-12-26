@@ -60,7 +60,13 @@ PAGE_SIZE=2048
 
 DISKIMG="${1:-}"
 if [[ -z "${DISKIMG}" ]]; then
-	DISKIMG="$(ls "${IMAGES}"/*.img 2>/dev/null | grep -v '\.burn\.img$' | head -1 || true)"
+	shopt -s nullglob
+	for f in "${IMAGES}"/*.img; do
+		case "${f}" in *.burn.img) continue ;; esac
+		DISKIMG="${f}"
+		break
+	done
+	shopt -u nullglob
 fi
 [[ -n "${DISKIMG}" && -f "${DISKIMG}" ]] \
 	|| die "No Armbian .img found in ${IMAGES}. Run scripts/build-armbian.sh first."

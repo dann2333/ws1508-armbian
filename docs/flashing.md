@@ -73,12 +73,12 @@ IP 从路由器的 DHCP 客户端列表里找，主机名是 `ws1508`。
 
 ## 二、NAND 版：刷引导 + U 盘跑系统
 
-这是 NAND 版的**正式用法**：把引导刷进 NAND，系统跑在 U 盘上。
+这是目前 NAND 版**已验证的正式用法**：把引导刷进 NAND，系统跑在 U 盘上。
 
-系统装不进内置 NAND。第一份 WS1508 NAND 版实测（issue #2）里的闪存是海力士
-**H27UBG8T2C**：MLC、8KB 页。UBI 拒绝挂载 MLC，主线驱动在 S805 上也读不了
-大于 4KB 的页，两条都是硬限制。见下面「二（进阶）」和
-[`hardware.md`](hardware.md) 里的实测数据。
+第一份 WS1508 NAND 版实测（issue #2）里的闪存是海力士 **H27UBG8T2C**
+（MLC、8KB 页）。本项目现已补齐 M8 控制器的 `new OOB` 布局与 `dist6`
+SLC 模拟支持，但完整读写和内置 NAND 启动尚未经过实机验证，见下面
+「二（进阶）」和 [`hardware.md`](hardware.md)。
 
 ### 1. 刷 U-Boot
 
@@ -136,32 +136,31 @@ sudo dd if=Armbian_*_ws1508_*.img of=/dev/sdX bs=4M status=progress conv=fsync
 
 ---
 
-## 二（进阶）、NAND 版：把系统装进内置 NAND —— 目前做不到
+## 二（进阶）、NAND 版：把系统装进内置 NAND —— 实验性（待实机验证）
 
-本项目实现过一条「内置 NAND 启动」的路：芯片按物理位置切成两半，
+本项目实现了一条「内置 NAND 启动」的路：芯片按物理位置切成两半，
 前 384MiB 归厂商引导栈（U-Boot 从里面的 `boot` 分区读一个 Android boot.img），
-后面归 Linux，用 UBI/UBIFS 做根文件系统。它建立在两个只有实机能确认的前提上：
-**芯片是 SLC**、**页不大于 4KB**。
+后面归 Linux，用 UBI/UBIFS 做根文件系统。
 
-第一份实测把两个前提都否定了：WS1508 NAND 版的闪存是海力士 **H27UBG8T2C**，
-MLC、8KB 页。
+实测 WS1508 NAND 版的闪存是海力士 **H27UBG8T2C**（MLC、8KB 页，issue #2）。
+现在驱动已补齐两处原本的阻塞：
 
-- UBI 拒绝挂载 MLC（`drivers/mtd/ubi/build.c`），后半段没法做根文件系统；
-- 厂商代码对大于 4KB 的页使用控制器的「new OOB」布局，主线驱动没有实现，
-  所以现在的内核会直接拒绝挂载这颗芯片。
+- `ws1508-0107` 实现了 M8 控制器用于大于 4KB 页的「new OOB」布局；
+- `ws1508-0108` 补上了海力士 20nm MLC 的 `dist6` 配对页表，并在 `ubi` 分区启用
+  `slc-mode`（SLC 模拟，仅写下页，UBI 可用空间约 **1.7GB**），让 UBI 可以安全挂载 MLC。
 
-所以这一节没有可执行的步骤了：NAND 安装包（`ws1508-nand.burn.img`）
-不再随 Release 发布，`ws1508-install-to-nand` 遇到 MLC 会在擦除前拒绝。
-代码留在仓库里，给万一存在的「SLC、页 ≤ 4KB」机器；
-`ws1508-info` 会显示你的芯片是 `nand`（SLC）还是 `mlc-nand`。
+但**目前还没有 WS1508 实机完成过端到端的读写和内置 NAND 启动测试**，所以：
 
-> 🔴 **如果你在旧版本上跑过 `ws1508-install-to-nand`：** 旧内核把 H27UBG8T2C
+- 推荐先在 U 盘系统里开启 `fdtfile=meson8b-ws1508-nand.dtb`（**不加** `allow_write=1`，
+  保持默认只读），重启后跑 `ws1508-info` 和 `sudo ws1508-nand-probe` 验证识别和只读探测；
+- 实验性的 `ws1508-nand.burn.img` 随每次 CI 构建上传在 Actions Artifacts
+  （`ws1508-nand-experimental`），在实机验证通过之前暂不随 Release 发布；
+- 遇到未提供配对表的其它 MLC 芯片时，`ws1508-install-to-nand` 仍会在擦除前直接拒绝。
+
+> 🔴 **如果你在更早的旧版本上跑过 `ws1508-install-to-nand`：** 旧内核把 H27UBG8T2C
 > 误认成 4KB 页，擦写命令落到的物理块和它以为的不一样，超出芯片的那部分地址
 > 还可能绕回芯片开头的厂商区。机器只要还能进 U-Boot、从 U 盘启动，就照常用；
 > 引导坏了就按上面「二、」重刷 `ws1508-uboot.burn.img`（勾「擦除 flash」）。
-
-真正能让这类盒子从内置 NAND 跑主线系统的路，是把厂商 `amlnf` 驱动连同
-NFTL 二进制移植到新内核（RK3229 上有先例），目前没有人做。
 
 ---
 
@@ -305,12 +304,11 @@ dd if=/dev/mmcblk1 of=/mnt/backup/ws1508-emmc.img bs=4M status=progress
 
 ### NAND 版：能做的只有诊断样本，**没有**可用的原厂备份路径
 
-NAND 版没有块设备。实验性的 NAND 设备树**如果**驱动肯接这颗芯片，
-会给出一个 `/dev/mtd0`（在 `/boot/armbianEnv.txt` 里加
-`fdtfile=meson8b-ws1508-nand.dtb` 重启）——「如果」是认真的：已知的
-WS1508 NAND 芯片海力士 H27UBG8T2C 是 8KB 页，驱动会直接拒绝它
-（`dmesg | grep -i meson-nand` 里能看到原因和芯片完整 ID），那就没有 `/dev/mtd0`。
-真出来了，`ws1508-nand-probe` 能从它 dump 一段出来：
+NAND 版没有块设备。切到实验性的 NAND 设备树（在 `/boot/armbianEnv.txt` 里加
+`fdtfile=meson8b-ws1508-nand.dtb` 重启）后，驱动挂载成功会给出 `/dev/mtd0`（`vendor`）
+和 `/dev/mtd1`（`ubi`）；如果遇到驱动不支持的芯片（例如 16KB 页、页+OOB 超过 16383
+字节的颗粒），`dmesg | grep -i meson-nand` 会说明原因并打印芯片完整 ID。
+挂载成功后，`ws1508-nand-probe` 能从它 dump 一段出来：
 
 ```bash
 sudo ws1508-nand-probe          # 只读；会问你要不要 dump
@@ -329,7 +327,7 @@ sudo nanddump --bb=dumpbad \
 **但这个 dump 不是备份，是诊断样本。** 它的用途是拿去和厂商 U-Boot 读出来的
 同一段做对照，判断驱动读得对不对。把它当成保险是错的，理由有三条：
 
-- ECC 强度和加扰器设置**还没被证实**和厂商一致（设备树里 ECC 是故意没写死的），
+- ECC 强度、加扰器与 `new OOB` 布局**还没在实机上被证实**和厂商一致，
   所以 dump 出来的内容本身就可能是错的；
 - `nanddump` 不加 `--omitoob` / `--noecc` 时**不含 OOB**，
   而厂商保留区的元数据就在 OOB 里；
@@ -372,8 +370,8 @@ sudo nanddump --bb=dumpbad \
    第一次开机要扩展根分区、重新生成 SSH 主机密钥，这机器慢。
 2. **蓝灯不闪、红灯常亮** = 通电正常但系统没起来。插一张做好的启动 U 盘再通电：
    - **能起来**（路由器里能看到 `ws1508` 拿到 IP）→ U-Boot 是好的。SSH 进去跑
-     `ws1508-info`：如果它说 `raw NAND`，那就是正常状态 —— NAND 版的系统
-     本来就跑在 U 盘上（内置 NAND 装不了系统，见上面「二（进阶）」）；
+     `ws1508-info`：如果它说 `raw NAND`，那就是正常状态 —— NAND 版默认从
+     U 盘跑系统（内置 NAND 支持尚在实验阶段，见上面「二（进阶）」）；
      如果说 `eMMC`，那是内置存储里那份系统坏了，跑 `sudo ws1508-install-to-emmc`
      重装一遍即可。
    - **插 U 盘也起不来** → 问题在 U-Boot。接双公头 USB 线通电，重刷
